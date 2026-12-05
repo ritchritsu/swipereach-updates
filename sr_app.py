@@ -812,7 +812,7 @@ def _preload():   # load the YouTube engine at startup so the first search start
         threading.Thread(target=warm, daemon=True).start()
         C.ls(); push('quota', Api().quota())
         try:   # backup: if the app has no leads but your sheet tab does, bring them back
-            if not C.load_leads() and C.load_settings().get('sheet_push', True):
+            if not C.leads_ro() and C.load_settings().get('sheet_push', True):
                 n = SH.restore()
                 if n: push('notice', f'Restored {n} leads from your Google Sheet backup'); push('rescored', n)
         except Exception as e: log.warning('restore: %s', e)
@@ -834,7 +834,7 @@ def _preload():   # load the YouTube engine at startup so the first search start
                 BO.check_all()
             S = C.load_settings()
             if not S.get('last_recheck'): S['last_recheck'] = time.time(); C.save_settings(S)   # first one a month from now (your leads were just checked)
-            if time.time() - float(S.get('last_recheck') or 0) > 30 * 86400 and C.load_leads():   # monthly: fresh stats, new emails, editor-left / slowing signals
+            if time.time() - float(S.get('last_recheck') or 0) > 30 * 86400 and C.leads_ro():   # monthly: fresh stats, new emails, editor-left / slowing signals
                 S['last_recheck'] = time.time(); C.save_settings(S)
                 n = C.rescore_leads(fetch=True, pause=lambda: bool(API.run)); push('rescored', n)
             S = C.load_settings()
@@ -843,6 +843,13 @@ def _preload():   # load the YouTube engine at startup so the first search start
                 BO.notify('Your SwipeReach week', f"{w['sent']} emails sent, {w['replies']} replies ({w['rate']}%), {w['new_leads']} new leads.")
         except Exception as e: log.warning('boosters: %s', e)
     threading.Thread(target=boosters, daemon=True).start()
+    def fresh_loop():   # every 3 h: which of today's best leads just uploaded (their RSS feed, no quota), so they come first
+        time.sleep(25)
+        while True:
+            try: BO.today(wait=True)
+            except Exception: pass
+            time.sleep(3 * 3600)
+    threading.Thread(target=fresh_loop, daemon=True).start()
     while True:
         try:   # once a day (after 9am): phone alert if follow-up drafts are waiting to be sent
             S = C.load_settings(); today = time.strftime('%Y-%m-%d')

@@ -178,7 +178,7 @@ def sync(pull=True):
             else:
                 want[I['Notes']] = ''; new.append(want)
             stamped[l['channel_id']] = {'status': l.get('status') or 'new', 'email': l.get('email') or '', 'first': l.get('first_name') or ''}
-        have = {l['channel_id'] for l in C.load_leads()}   # fresh: leads Find added during this sync are NOT gone
+        have = {l['channel_id'] for l in C.leads_ro()}   # fresh: leads Find added during this sync are NOT gone
         for cid, (n, cur) in rows.items():   # you pressed Never in the app: keep the row as history, mark it Removed
             if cid not in have and str(cur[I['Status']]) != 'Removed':
                 data.append({'range': f"'{TAB}'!A{n}", 'values': [['Removed']]})
@@ -196,7 +196,7 @@ def restore():
     """rebuild leads from the tab (backup). returns how many leads were restored"""
     L, s, sid = _svc()
     vals = s.spreadsheets().values().get(spreadsheetId=sid, range=f"'{TAB}'!A2:{LAST}", valueRenderOption='FORMULA').execute().get('values', [])
-    have = {x['channel_id'] for x in C.load_leads()}; got = []
+    have = {x['channel_id'] for x in C.leads_ro()}; got = []
     for r in vals:
         r = list(r) + [''] * (NCOL - len(r)); cid = str(r[I['Channel ID']]).strip()
         if not cid or cid in have or str(r[I['Status']]) == 'Removed': continue
@@ -255,7 +255,7 @@ def selftest():
         ensure_tab(); step(True, f'Connected, tab "{TAB}" ready (your old V2 tab is untouched, only read to skip old channels)')
         hdr = s.spreadsheets().values().get(spreadsheetId=sid, range=f"'{TAB}'!A1:{LAST}1").execute().get('values', [[]])
         step((hdr[0] if hdr else []) == COLS, 'Columns match' if (hdr[0] if hdr else []) == COLS else 'Header row was changed, columns may be off')
-        r = sync(); n = len(C.load_leads())
+        r = sync(); n = len(C.leads_ro())
         step(True, f"Synced: {r['added']} added, {r['updated']} updated, {r['pulled']} edits pulled from the sheet ({n} leads in the app)")
         ids, hs = known_ids(); step(True, f'{len(ids) + len(hs)} channels known from your sheet tabs (never found twice)')
         s.spreadsheets().values().update(spreadsheetId=sid, range=f"'{TAB}'!A1", valueInputOption='RAW', body={'values': [[COLS[0]]]}).execute()

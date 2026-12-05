@@ -657,7 +657,72 @@ def winning_subjects():
 # =====================================================================================================
 # 3) TODAY'S LIST
 # =====================================================================================================
-def today(n=None):
+# ---- fresh uploads: email them while their new video is still new (their RSS feed: free, no YouTube quota) ----
+_FRESH = {}   # channel_id -> (checked at, newest long video or None)
+_SHORT = {}   # video_id -> True if it's a Short
+_FRESH_RUN = [False]
+def _rss(cid):
+    import html
+    req = urllib.request.Request('https://www.youtube.com/feeds/videos.xml?channel_id=' + urllib.parse.quote(cid), headers={'User-Agent': 'Mozilla/5.0'})
+    x = urllib.request.urlopen(req, timeout=8).read().decode('utf-8', 'ignore'); E = []
+    for m in re.finditer(r'<entry>(.*?)</entry>', x, re.S):
+        b = m.group(1); g = lambda rx: (re.search(rx, b, re.S) or [None, ''])[1]
+        vid = g(r'<yt:videoId>([^<]+)')
+        if vid: E.append({'video_id': vid, 'title': html.unescape(g(r'<title>([^<]*)')), 'published_raw': g(r'<published>([^<]+)'),
+                          'views': g(r'<media:statistics views="(\d+)"'), 'thumbnail': f'https://i.ytimg.com/vi/{vid}/mqdefault.jpg'})
+    return E
+def _is_short(vid):
+    """youtube.com/shorts/ID answers 200 for a Short and redirects for a normal video"""
+    if vid in _SHORT: return _SHORT[vid]
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k): return None
+    try:
+        r = urllib.request.build_opener(NoRedirect).open(urllib.request.Request('https://www.youtube.com/shorts/' + vid, method='HEAD', headers={'User-Agent': 'Mozilla/5.0'}), timeout=6)
+        v = r.status == 200
+    except urllib.error.HTTPError as e: v = False if 300 <= e.code < 400 else None
+    except Exception: v = None
+    if v is not None: _SHORT[vid] = v
+    return bool(v)
+def _newest_long(cid):
+    E = _rss(cid)
+    for e in E[:4]:   # their newest real video (Shorts skipped): that's what the compliment is about
+        if not _is_short(e['video_id']): return e
+    return None
+def freshen(cids, workers=12):
+    """check these channels' newest video; leads whose newest video changed get it as their 'latest video'"""
+    from concurrent.futures import ThreadPoolExecutor
+    todo = [c for c in cids if c and not str(c).startswith('m-') and time.time() - (_FRESH.get(c) or (0,))[0] > 6 * 3600]
+    def one(c):
+        try: _FRESH[c] = (time.time(), _newest_long(c))
+        except Exception: _FRESH[c] = (time.time(), (_FRESH.get(c) or (0, None))[1])
+    with ThreadPoolExecutor(workers) as ex: list(ex.map(one, todo))
+    upd = {c: _FRESH[c][1] for c in cids if _FRESH.get(c) and _FRESH[c][1]}
+    if not upd: return 0
+    def f(L):
+        n = 0
+        for l in L:
+            e = upd.get(l.get('channel_id'))
+            if not e: continue
+            lv = l.get('latest_video') or {}
+            if lv.get('video_id') == e['video_id']: continue
+            old = _dt(lv.get('published_raw') or lv.get('published')); new = _dt(e['published_raw'])
+            if old and new and new <= old: continue
+            l['latest_video'] = {'video_id': e['video_id'], 'title': e['title'], 'url': 'https://www.youtube.com/watch?v=' + e['video_id'], 'thumbnail': e['thumbnail'],
+                                 'published': e['published_raw'][:10], 'published_raw': e['published_raw'], 'views': e['views'], 'duration': ''}
+            n += 1
+        return n
+    return C.mutate(f)
+def freshen_bg(cids):
+    if _FRESH_RUN[0]: return
+    _FRESH_RUN[0] = True
+    def go():
+        try: freshen(cids)
+        finally: _FRESH_RUN[0] = False
+    threading.Thread(target=go, daemon=True).start()
+
+_ROLE_COLD = re.compile(r'^(info|support|sales|admin|office|help|enquiries|inquiries|mail|noreply|orders|billing|service|customerservice)\b')   # a company desk, rarely the creator
+_ROLE_OK = re.compile(r'^(contact|hello|hi|team|business|partnerships?|collabs?|booking|management|media|press|marketing)\b')   # usually the creator's own business inbox
+def today(n=None, wait=False):
     w = warmup(); goal = int(((C.load_settings().get('ui') or {}).get('goal')) or 30)
     n = n or (w['left'] if w.get('on') else max(0, goal - w['sent_today'])) or 0
     boost = niche_boost(); picks = []
@@ -672,15 +737,30 @@ def today(n=None):
         if 'pays_editor' in sig or 'credits an editor' in r: pts += 6; why.append('already pays an editor')
         if (l.get('email_check') or {}).get('ok') is True: pts += 3
         if is_agency(l.get('email')): pts -= 12; why.append('agency email (may not reach them)')
+        u = (l.get('email') or '').split('@')[0].lower()
+        if _ROLE_COLD.match(u): pts -= 8; why.append('shared inbox (info@ / support@): may not reach them')
+        elif _ROLE_OK.match(u): pts -= 2
         b = boost.get(l.get('niche'))
         if b:
             pts += b
             if abs(b) >= 3: why.append(f"{l.get('niche')} replies {'more' if b > 0 else 'less'} than average")
-        lv = _dt((l.get('latest_video') or {}).get('published_raw') or (l.get('latest_video') or {}).get('published'))
-        if lv and (datetime.now(timezone.utc) - lv).days <= 7: pts += 4; why.append('posted this week')
         picks.append((pts, l['channel_id'], why))
-    picks.sort(key=lambda x: -x[0])
-    return {'ids': [p[1] for p in picks[:max(0, n)]], 'why': {p[1]: p[2] for p in picks[:max(0, n)]}, 'limit': n, 'warmup': w}
+    # fresh uploads first: check the newest video of the best candidates (free RSS, 6 h cache) and rank by how new it is
+    picks.sort(key=lambda x: -x[0]); top = picks[:max(60, 4 * max(0, n))]
+    if wait: freshen([p[1] for p in top])
+    else: freshen_bg([p[1] for p in top])
+    idx = C._index(); now = datetime.now(timezone.utc); out = []
+    for pts, cid, why in top:
+        l = idx.get(cid) or {}; lv = l.get('latest_video') or {}; d = _dt(lv.get('published_raw') or lv.get('published'))
+        if d:
+            age = (now - d).total_seconds() / 86400
+            if age <= 2: pts += 30; why = ['new video ' + ('today' if age < 1 else 'yesterday') + ': email while it is fresh'] + why
+            elif age <= 4: pts += 15; why = [f'new video {int(age)} days ago'] + why
+            elif age <= 7: pts += 6; why = ['posted this week'] + why
+            elif age > 45 and _FRESH.get(cid) and _FRESH[cid][1]: pts -= 15; why = why + [f'no new video in {int(age)} days']
+        out.append((pts, cid, why))
+    out.sort(key=lambda x: -x[0])
+    return {'ids': [p[1] for p in out[:max(0, n)]], 'why': {p[1]: p[2] for p in out[:max(0, n)]}, 'limit': n, 'warmup': w}
 
 
 # =====================================================================================================

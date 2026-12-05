@@ -382,12 +382,31 @@ def _read_disk():
                 return d
             except Exception: continue
         raise LeadsFileDamaged('leads.json is damaged and no backup could be read')
+JOURNAL = LEADS_FILE + '.journal'   # small changes are appended here (milliseconds); leads.json is rewritten only now and then
+def _replay(L):
+    """apply the change journal on top of leads.json (a cut-off last line from a crash is skipped)"""
+    if not os.path.exists(JOURNAL): return L
+    pos = {l.get('channel_id'): i for i, l in enumerate(L)}; dead = set()
+    with open(JOURNAL, encoding='utf-8') as f:
+        for line in f:
+            try: r = json.loads(line)
+            except Exception: continue
+            if 'l' in r:
+                l = r['l']; c = l.get('channel_id'); i = pos.get(c)
+                if i is None or i in dead: pos[c] = len(L); L.append(l)
+                else: L[i] = l
+            elif 'd' in r:
+                i = pos.pop(r['d'], None)
+                if i is not None: dead.add(i)
+    return [l for i, l in enumerate(L) if i not in dead] if dead else L
 def _live():
     """the live list. Re-read only if the file was changed by something else (a fix script) and we have nothing unsaved."""
     with _lock:
         k = _disk_key()
         if _LIVE['L'] is None or (not _PEND['t'] and k != _LIVE['disk']):
-            _LIVE['L'] = _read_disk(); _LIVE['disk'] = k; _LIVE['idx'] = None; _bump()
+            first = _LIVE['L'] is None
+            _LIVE['L'] = _replay(_read_disk()); _LIVE['disk'] = k; _LIVE['idx'] = None; _FP.clear(); _bump()
+            if first: threading.Timer(3.0, lambda: mutate(lambda L: None)).start()   # change-check snapshots ready before the first sync needs them
         return _LIVE['L']
 def load_leads():
     """your own copy of all leads (safe to change; save with save_leads). Prefer leads_ro/mutate: they don't copy."""
@@ -446,46 +465,90 @@ def add_leads(new):
     if n: _tag_new_soon([l.get('channel_id') for l in new])
     return n
 _BAK_T = [0.0]; _PEND = {'t': None}
+_DIRTY = {'full': False, 'cids': set(), 'dead': set()}   # what the next write has to put on disk
+_FP = {}   # id(lead) -> snapshot as of the last change check (tells mutate() which leads it really changed)
+_D, _Li = dict, list
+def _nest(l):
+    return [(k, v.copy(), tuple(len(x) for x in v.values() if x.__class__ is _Li or x.__class__ is _D)) if v.__class__ is _D else (k, len(v))
+            for k, v in l.items() if v.__class__ is _D or v.__class__ is _Li]
+def _fp(l):
+    """snapshot of one lead: a shallow copy, plus copies/sizes of the lists and dicts inside it (catches history.append and the like)"""
+    return (l.copy(), _nest(l))
+def _same(l, s): return s is not None and l == s[0] and _nest(l) == s[1]
 def save_leads(L):
     """replace all leads. The app sees it at once; the disk write happens a moment later in the background (several quick changes = one write)."""
     if not isinstance(L, list): return
     with _lock:
-        _LIVE['L'] = L; _LIVE['idx'] = None; _bump(); _schedule()
+        _LIVE['L'] = L; _LIVE['idx'] = None; _FP.clear(); _DIRTY['full'] = True; _bump(); _schedule()
 def _schedule():
     if not _PEND['t']:
         _PEND['t'] = threading.Timer(0.5, flush_leads); _PEND['t'].daemon = True; _PEND['t'].start()
-def flush_leads():
-    with _lock:
-        if not _PEND['t']: return
-        _PEND['t'] = None; L = _LIVE['L']
-        if L is None: return
-        data = json.dumps(L, separators=(',', ':'))   # compact: the fast path
+def _write_full(L):
+    data = json.dumps(L, separators=(',', ':'))
     tmp = LEADS_FILE + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as f: f.write(data); f.flush(); os.fsync(f.fileno())
-    if os.path.exists(LEADS_FILE) and time.time() - _BAK_T[0] > 30:
+    if os.path.exists(LEADS_FILE) and time.time() - _BAK_T[0] > 600:
         try: shutil.copyfile(LEADS_FILE, LEADS_FILE + '.bak'); _BAK_T[0] = time.time()   # last good copy
         except Exception: pass
     with _lock:
         os.replace(tmp, LEADS_FILE)
-        if not _PEND['t']: _LIVE['disk'] = _disk_key()
+        try: os.remove(JOURNAL)
+        except Exception: pass
+        _LIVE['disk'] = _disk_key()
     try:   # one dated backup per day, keep 14
         day = os.path.join(BACKUPS, f'leads-{_now().strftime("%Y-%m-%d")}.json')
         if not os.path.exists(day):
             os.makedirs(BACKUPS, exist_ok=True); shutil.copyfile(LEADS_FILE, day)
             for old in sorted(os.listdir(BACKUPS))[:-14]: os.remove(os.path.join(BACKUPS, old))
     except Exception: pass
-import atexit; atexit.register(flush_leads)   # never lose the last change when the app closes
+def flush_leads(compact=False):
+    """write what changed. Normally: append the changed leads to the journal (a few KB, instant). The whole 200 MB
+    leads.json is rewritten only when the list was replaced/reordered, when the journal gets big, or when the app closes."""
+    with _lock:
+        if not _PEND['t'] and not compact: return
+        _PEND['t'] = None; L = _LIVE['L']
+        if L is None: return
+        jsz = os.path.getsize(JOURNAL) if os.path.exists(JOURNAL) else 0
+        full = _DIRTY['full'] or not os.path.exists(LEADS_FILE) or jsz > 40e6 or (compact and (jsz or _DIRTY['cids'] or _DIRTY['dead']))
+        if not full:
+            idx = _index(); lines = [json.dumps({'d': c}) for c in _DIRTY['dead']]
+            pos = {l.get('channel_id'): i for i, l in enumerate(L)}   # in list order, so new leads come back in the same order
+            lines += [json.dumps({'l': idx[c]}, separators=(',', ':')) for c in sorted((c for c in _DIRTY['cids'] if c in idx), key=lambda c: pos.get(c, 0))]
+        _DIRTY['full'] = False; _DIRTY['cids'] = set(); _DIRTY['dead'] = set()
+        if not full:
+            if lines:
+                with open(JOURNAL, 'a', encoding='utf-8') as f: f.write('\n'.join(lines) + '\n'); f.flush(); os.fsync(f.fileno())
+            return
+    _write_full(L)
+import atexit; atexit.register(lambda: flush_leads(compact=True))   # never lose the last change when the app closes; leaves one tidy leads.json
 
 def mutate(fn):
-    """change leads in place: fn(list) edits the live list; no copying of 30,000 leads per click"""
+    """change leads in place: fn(list) edits the live list; no copying of 30,000 leads per click.
+    Afterwards only the leads that really changed are saved and sent to the page (a sync that changes nothing costs nothing)."""
     with _lock:
-        L = _live(); r = fn(L); _LIVE['idx'] = None
-        _bump(); _schedule(); return r
+        L = _live()
+        if not _FP or len(_FP) != len(L): _FP.clear(); _FP.update((id(l), _fp(l)) for l in L)
+        before = {id(l): l.get('channel_id') for l in L}
+        r = fn(L)
+        now = set(); changed = []
+        for l in L:
+            i = id(l); now.add(i)
+            if not _same(l, _FP.get(i)): _FP[i] = _fp(l); changed.append(l.get('channel_id'))
+        dead = [c for i, c in before.items() if i not in now]
+        for i in [i for i in _FP if i not in now]: del _FP[i]
+        if not changed and not dead: return r
+        _LIVE['idx'] = None
+        live_ids = {l.get('channel_id') for l in L}
+        _DIRTY['dead'].update(c for c in dead if c not in live_ids); _DIRTY['cids'].update(changed)
+        if dead or len(changed) > 2000: _bump()   # huge changes / removals: the page reloads the list
+        else:
+            for c in changed: _bump(c)
+        _schedule(); return r
 def patch(cid, **kw):
     with _lock:
         l = _index().get(cid)
         if l is None or l not in _live(): return mutate(lambda L: next((x.update(kw) or x for x in L if x['channel_id'] == cid), None))
-        l.update(kw); _bump(cid); _schedule(); return l
+        l.update(kw); _FP[id(l)] = _fp(l); _DIRTY['cids'].add(cid); _bump(cid); _schedule(); return l
 def add_lead(lead):
     def f(L):
         if lead['channel_id'] in {x['channel_id'] for x in L}: return False
@@ -733,7 +796,7 @@ def rescore_leads(fetch=True, progress=None, pause=lambda: False):
     """re-score saved leads with the current rules. Uses saved channel data, and fetches it again when it has expired
     (about 3 quota units per lead). Also re-checks email, website and first name with the stricter rules."""
     from concurrent.futures import ThreadPoolExecutor
-    L = ls(); S = load_settings(); leads = [dict(x) for x in load_leads() if x.get('mode') != 'manual']; upd = {}; changed = [0]; done = [0]
+    L = ls(); S = load_settings(); leads = [dict(x) for x in leads_ro() if x.get('mode') != 'manual']; upd = {}; changed = [0]; done = [0]
     run = Run()
     def one(l):
         cid = l['channel_id']
@@ -1108,9 +1171,9 @@ class Run:
     def similar(self, cid, S=None, limit=40):
         """lookalikes of a lead you liked: its featured channels + topic searches (old SwipeReach 'Discover similar')"""
         L = ls(); S = dict(load_settings(), **(S or {}))
-        seed = next((l for l in load_leads() if l['channel_id'] == cid), {}); info = L.get_channel_info(cid) or {}
+        seed = dict(next((l for l in leads_ro() if l['channel_id'] == cid), {})); info = L.get_channel_info(cid) or {}
         vids = self.videos(cid, 15) or []
-        existing = {l['channel_id'] for l in load_leads()}
+        existing = {l['channel_id'] for l in leads_ro()}
         try: processed = set(L.load_processed_ids())
         except Exception: processed = set()
         ids = []
