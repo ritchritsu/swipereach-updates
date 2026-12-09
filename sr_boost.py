@@ -408,8 +408,28 @@ def price(lead):
     cc = str(lead.get('country') or '').upper()
     if cc in HIGH_PAY: why.append(f'based in {cc}')
     elif cc and cc not in ('N/A', ''): lo, hi = lo * 0.75, hi * 0.8; why.append(f'based in {cc} (usually lower budgets)')
+    # the course's runtime formula: base is for an ~11.5 min video, minus $15 a minute under, plus $10 a minute over
+    # (scaled to this channel's tier, so a big channel's minute is worth more than a small one's)
+    mins = _typical_minutes(lead)
+    if mins:
+        f = ((lo + hi) / 2) / 200.0; adj = (mins - 11.5) * (10 if mins > 11.5 else 15) * f
+        adj = max(adj, -0.45 * lo); lo, hi = lo + adj, hi + adj
+        if abs(mins - 11.5) >= 2: why.append(f'their videos run ~{round(mins)} min')
     rnd = lambda x: int(round(x / 10.0) * 10)
-    return {'low': rnd(lo), 'high': rnd(hi), 'text': f'${rnd(lo)}-{rnd(hi)} per 10-20 min video', 'why': ', '.join(why) or 'based on their views'}
+    span = f'~{round(mins)} min video' if mins else '10-20 min video'
+    return {'low': rnd(lo), 'high': rnd(hi), 'text': f'${rnd(lo)}-{rnd(hi)} per {span}', 'why': ', '.join(why) or 'based on their views',
+            'monthly': f'${rnd(lo * 4 * 0.9)}-{rnd(hi * 4 * 0.9)}/month for 4 videos', 'minutes': round(mins) if mins else None}
+
+def _typical_minutes(lead):
+    """how long their videos usually are: the research's newest uploads, else the latest video's length"""
+    t = (lead.get('research') or {}).get('typical_len')
+    if t: return t / 60
+    d = str((lead.get('latest_video') or {}).get('duration') or '')
+    m = re.match(r'(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?$', d.strip())
+    if m and any(m.groups()):
+        h, mn, s = (int(x or 0) for x in m.groups()); sec = h * 3600 + mn * 60 + s
+        if sec >= 180: return min(sec, 3 * 3600) / 60
+    return None
 
 
 # =====================================================================================================
@@ -473,22 +493,26 @@ def reply_text(lead, reply):
     """their reply -> your answer: Claude with your master doc when it can, otherwise your own short templates"""
     import sr_compose as X
     k = kind_of(reply); n = lead.get('first_name') or ''; p = price(lead)
-    tmpl = {'sure': f"Awesome{', ' + n if n else ''}! I'll get started on it and send it over in the next day or two 🙂",
-            'price': f"Great question! For videos like yours I usually charge around {p['text'].replace(' per 10-20 min video', '')} per video, depending on length and how much "
+    trial = lead.get('status') in ('pitched', 'client') or bool(lead.get('sample_sent'))   # they've seen the 15-20 s edit
+    tmpl = {'sure': f"Awesome{', ' + n if n else ''}! I'll get started on it and send it over in the next day or two 🙂 Is there a video you'd like me to use, or should I pick one?",
+            'price': f"Great question! For videos like yours I usually charge around {re.sub(r' per .*$', '', p['text'])} per video ({p.get('monthly', '')} as a monthly setup), depending on length and how much "
                      f"editing it needs. Happy to do the first short sample free so you can see if it's a fit. Want me to send it over?",
+            'price_later': f"Happy to go over that{', ' + n if n else ''}! Easiest is I send the 15-20 second edit first so you can see if the style fits, then I'll give you a price that matches what you need. Sound good?",
             'no': "Totally understand, thanks for getting back to me! If anything changes down the line, feel free to reach out anytime.",
             'question': f"Thanks for getting back to me{', ' + n if n else ''}! "}
     try:
         prompt = (X.VOICE + "\nYou are replying, as Ritch (long-form video editor), to a creator who answered his cold email. Use Ritch's rules below. "
                   "Short (under 80 words), warm, human, no sign-off, no subject. If they said yes to the free 15-20 second sample, say you'll send it in a day or two. "
-                  f"If they ask about price, a fair range for them is {p['text']} (only give it if they asked). If they decline, be gracious in one or two lines.\n"
+                  + (f"If they ask about price, a fair range for them is {p['text']}, and as an anchor {p.get('monthly', '')} as a regular monthly setup (only give prices if they asked). " if trial else
+                     "NO PRICE YET: they haven't seen the free 15-20 second edit. If they ask about price, say you'll send the edit first so they can see the fit, then a price that matches. ") +
+                  "If they said sure, either say you'll send the edit in a day or two or ask what style they'd like. If they decline, be gracious in one or two lines.\n"
                   "Ritch's rules:\n" + X._rules()[:6000] + f"\n\nTheir channel: {lead.get('title')} ({lead.get('niche')}). Their reply:\n<<<\n{reply}\n>>>\n"
                   'Reply ONLY with JSON: {"body": ""}')
         m = re.search(r'\{.*\}', X.ask_claude(prompt, 120), re.S)
         b = X.fix(json.loads(m.group(0))['body']).strip()
         if b: return {'body': b, 'kind': k, 'engine': 'claude'}
     except Exception: pass
-    return {'body': tmpl[k], 'kind': k, 'engine': 'template'}
+    return {'body': tmpl['price_later' if k == 'price' and not trial else k], 'kind': k, 'engine': 'template'}
 
 
 def reply_draft(lead):
@@ -530,7 +554,7 @@ def sample_kit(lead, log=lambda m: None):
     except Exception: pass
     dur = 0
     try:
-        p = subprocess.run([yd, '--no-warnings', '--print', 'duration', 'https://www.youtube.com/watch?v=' + vid], capture_output=True, text=True, timeout=60, creationflags=X.NOFLAGS)
+        p = subprocess.run([yd] + X._jsrt(yd) + ['--no-warnings', '--print', 'duration', 'https://www.youtube.com/watch?v=' + vid], capture_output=True, text=True, timeout=60, creationflags=X.NOFLAGS)
         dur = float((p.stdout or '0').strip().splitlines()[0])
     except Exception: pass
     start, why = _pick_moment(lead, dur)
@@ -539,7 +563,7 @@ def sample_kit(lead, log=lambda m: None):
     d = os.path.join(os.path.expanduser('~'), 'Videos', 'SwipeReach Samples', safe); os.makedirs(d, exist_ok=True)
     out = os.path.join(d, f'{safe} - {start // 60}m{start % 60:02d}s.mp4')
     log(f'downloading {start // 60}:{start % 60:02d}-{end // 60}:{end % 60:02d} of their latest video')
-    p = subprocess.run([yd, '--no-warnings', '--no-playlist', '-f', 'bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b',
+    p = subprocess.run([yd] + X._jsrt(yd) + ['--no-warnings', '--no-playlist', '-f', 'bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b',
                         '--merge-output-format', 'mp4', '--download-sections', f'*{start}-{end}', '--force-keyframes-at-cuts', '--ffmpeg-location', ff,
                         '-o', out, '--force-overwrites', 'https://www.youtube.com/watch?v=' + vid], capture_output=True, text=True, timeout=600, creationflags=X.NOFLAGS)
     ok = os.path.exists(out) and os.path.getsize(out) > 100000
@@ -782,7 +806,7 @@ def dm_backups():
         n = l.get('first_name') or ''
         out.append({'cid': l['channel_id'], 'title': l.get('title'), 'links': links,
                     'text': f"Hey{(' ' + n) if n else ''}! Sent you an email a little while back about your videos, not sure if it reached you. "
-                            "I edit long-form for another creator and had an idea for a quick 15-20 sec edit of one of yours. Mind if I send it over here?"})
+                            "I work with another creator on long-form and had an idea for a quick 15-20 sec edit of one of yours. Mind if I send it over here?"})
     return out
 
 
@@ -850,8 +874,63 @@ def client_care():
         if re.search(r'thumbnail', r, re.I) is None: ideas.append('thumbnails, if they make their own')
         m = re.search(r'([\d.]+) long videos/week', r)
         if m and float(m.group(1)) >= 1.5: ideas.append(f'a monthly package ({m.group(1)} videos/week)')
-        out.append({'cid': l['channel_id'], 'title': l.get('title'), 'last_upload': lv.get('published') or '', 'ideas': ideas})
+        out.append({'cid': l['channel_id'], 'title': l.get('title'), 'last_upload': lv.get('published') or '', 'ideas': ideas, 'nudge': care_nudge(l)})
     return out
+
+# =====================================================================================================
+# EDITOR-TO-EDITOR LEADS (course): busy editors pass on work. Your leads' video descriptions already name their editors.
+# =====================================================================================================
+_ED_RX = re.compile(r'already credits an editor \((.+?)\) - proven payer')
+def editor_leads():
+    """every editor credited by your leads, grouped (one editor can cut for several of your leads), with a short message ready.
+    The offer is the course's: help with the boring parts (syncing, pulling clips, a first assembly) when they're swamped."""
+    ed = {}
+    for l in C.leads_ro():
+        for r in l.get('reasons') or []:
+            m = _ED_RX.search(str(r))
+            if not m: continue
+            for name in [x.strip(' .,:-') for x in m.group(1).split(',') if x.strip(' .,:-')]:
+                e = ed.setdefault(name.lower(), {'name': name, 'channels': [], 'subs': 0})
+                if any(c['cid'] == l['channel_id'] for c in e['channels']): continue
+                e['channels'].append({'cid': l['channel_id'], 'title': l.get('title') or '', 'subs': int(l.get('subs') or 0), 'video': (l.get('latest_video') or {}).get('title') or ''})
+                e['subs'] += int(l.get('subs') or 0)
+    done = C.load_settings().get('editor_contacted') or {}
+    out = []
+    for k, e in ed.items():
+        h = e['name'] if e['name'].startswith('@') else ''
+        e['url'] = ('https://www.youtube.com/' + h) if h else ('https://www.google.com/search?q=' + urllib.parse.quote(f'"{e["name"]}" video editor'))
+        e['contacted'] = done.get(k, '')
+        top = max(e['channels'], key=lambda c: c['subs'])
+        first = '' if h else e['name'].split()[0]
+        vid = re.split(r'\s[|\-–—:]\s|\(|\[', top['video'] or '')[0].strip()
+        e['message'] = (f"Hey{' ' + first if first else ''}, saw you edit for {top['title']}" + (f', "{vid}" was so good' if vid and len(vid) <= 60 else '') + ". "
+                        "I'm a long-form editor too. If you ever get swamped, I'm happy to take the boring parts off your plate (syncing, pulling clips, a first assembly) "
+                        "so you can focus on the fun stuff. Happy to do a small one free so you can see how I work.")
+        out.append(e)
+    out.sort(key=lambda e: (bool(e['contacted']), -len(e['channels']), -e['subs']))
+    return out
+
+def editor_contacted(name, on=True):
+    S = C.load_settings(); d = dict(S.get('editor_contacted') or {}); k = (name or '').lower()
+    if on: d[k] = datetime.now(timezone.utc).isoformat()[:10]
+    else: d.pop(k, None)
+    S['editor_contacted'] = d; C.save_settings(S); return True
+
+def care_nudge(l, now=None):
+    """the course's client timeline, one step at a time: referral ask (~3 weeks), monthly setup (~1 month), extra work (~2 months),
+    rate raise (~3 months). Returns the next one that's due and not done yet, with a message ready to copy."""
+    h = [x for x in (l.get('history') or []) if x.get('status') in ('client', 'won')]
+    t = _dt(h[0]['t']) if h else None
+    if not t: return None
+    days = ((now or datetime.now(timezone.utc)) - t).days; done = l.get('care_done') or {}; n = l.get('first_name') or ''
+    hi = price(l)['high']
+    steps = [(21, 'referral', 'Ask for a referral', f"Really enjoying working on your videos{', ' + n if n else ''}! If you know any other creators who could use an editor, I'd love an intro."),
+             (30, 'retainer', 'Offer a monthly setup', f"Hey{' ' + n if n else ''}, loving working on these. Since you're uploading regularly, want to lock in a monthly setup? I'd hold a slot for you every week and it works out a bit cheaper per video."),
+             (60, 'upsell', 'Offer extra work', "Also happy to cut 3-4 Shorts from each long video if you want more reach from the same footage. Want me to do that for the next one?"),
+             (90, 'raise', 'Raise your rate', f"Hey{' ' + n if n else ''}, quick heads up: from next month my rate for new videos goes to ${hi}. Happy to keep the current rate for your next 2 videos. Really enjoying the work!")]
+    for d, k, label, msg in steps:
+        if days >= d and k not in done: return {'kind': k, 'label': label, 'text': msg, 'days': days}
+    return None
 
 
 # =====================================================================================================

@@ -134,32 +134,71 @@ STYLES['best'] = (
  "SUBJECTS: 3 different ones under 40 chars, lowercase, no emojis, no '!': plain and specific ('your cute house video'), curiosity "
  "('quick idea for your channel'), or a question ('still editing these yourself?'). Never 'Opportunity', 'Collaboration', 'Video editing services'. "
  "Best one in \"subject\", all 3 in \"subjects\".")
+# deep research: same shape as best-of-both (your greeting, picture and closing go around it), but the opener comes from
+# the research brief (9 videos read) and names one exact moment with its time
+STYLES['deep'] = (
+ "DEEP RESEARCH: you write ONLY the opener. The app adds 'Hey [name],', the picture and Ritch's fixed closing (which is where he says he edits).\n"
+ "Write it the way Editor Josh teaches: PRAISE, then INSIGHT, then CURIOSITY, warm and human, like a real fan who's been watching for a while. "
+ "Never abrupt, never clipped, never a diagnosis.\n"
+ "\"body\" = 3-4 flowing sentences, 40-60 words (the whole email must stay under 120):\n"
+ "1) PRAISE (1-2 sentences): a genuine, specific reaction as a viewer to their latest video, with real enthusiasm. Name one concrete thing "
+ "(a moment, a habit, how they explain or react) and how it felt to watch: 'Just watched your ___ video and ___ was so good', "
+ "'the way you ___ is insanely immersive', 'your reactions really draw people in'. Paraphrase the transcript or brief, never invent.\n"
+ "2) INSIGHT (1 sentence): something you can only notice by following the channel, said with admiration: what their best videos have in common, "
+ "how the newer ones have grown since the early days, or what viewers keep saying (journey / change_over_time / viewers_say). "
+ "e.g. 'It's cool seeing how much tighter your videos have gotten since the early ___ ones.'\n"
+ "3) CURIOSITY (1 sentence): one soft idea for what they could gain, from curiosity_line / leverage_point, as a possibility not a flaw: "
+ "'I could see ___ pulling even more people in', 'I think there's a chance ___ could make those moments hit even harder'.\n"
+ "Somewhere in the opener, add ONE casual, human hint that you've watched more than one video, worded freshly each time "
+ "(e.g. 'ended up going down a rabbit hole on your channel', 'went back to some of your older stuff too', 'crazy seeing how far it's come since the early videos'). "
+ "Never list or count what you watched ('3 popular, 3 oldest', '9 videos'), never say 'I checked' or 'I researched'. Don't say you're an editor, don't mention the picture, no questions. "
+ "No em-dashes, no client names. TIMES_RULE\n"
+ "If SITUATION says they're hiring, start with 'Saw you're looking for an editor for the channel,' then the praise.\n"
+ "SUBJECTS: 'your [specific video topic] video' style: lowercase, under 40 chars, no numbers, no question mark, no emojis, no '!'. "
+ "Best one in \"subject\", 3 different ones in \"subjects\".\n"
+ "SOURCES: also return \"sources\": one entry per claim in your opener, [{\"claim\": \"the words you used\", \"video\": \"exact title it came from, or 'viewer comments' / 'channel history'\"}], so Ritch can check every line before a reply or a call.")
+_TIMES_ON = "TIMES: you may name the brief's best_moment with its time in sentence 2 ('the bit at 3:12 where ___'), only a time that's in the brief. No time in subjects."
+_TIMES_OFF = "TIMES: never write a timestamp or exact time anywhere (no 'at 3:12', no 'm:ss'), in the body or the subjects."
+def deep_times(): return bool(C.load_settings().get('deep_times'))
 # the closing has to fit the picture: a frame from their video = "here's what I'd do", your selfie with it open in Premiere = you've already started
 # one closing for every picture (frame or selfie): curiosity about "specific stuff" in THEIR video (Flick), a free tiny preview
 # (reciprocity), proof + scarcity in one line, the reply made obvious, and an easy out (Malice)
 BEST_CLOSE = ("There's some specific stuff in this video I can see working really well with my editing. "
               "Mind if I send over a quick 15-20 second edit showing how it'd look?\n\n"
-              "I'm editing for another creator right now and have room for one more, so just reply \"sure\" and I'll send it over.\n\n"
+              "I'm working with another creator right now and have room for one more, so just reply \"sure\" and I'll send it over.\n\n"
               "If you've got editing covered, no worries!")
 BEST_CLOSE_SELFIE = BEST_CLOSE
-_OLD_CLOSES = ["I'm currently editing for another creator right now and have room for another, and I'd love to cut a quick 15-20 second edit "
+_OLD_CLOSES = [BEST_CLOSE.replace("I'm working with another creator", "I'm editing for another creator"),
+               "I'm currently editing for another creator right now and have room for another, and I'd love to cut a quick 15-20 second edit "
                "from this video to show you what I'd do with it.\n\nJust reply \"sure\" and I'll send it over.\n\nIf you've got editing covered, no worries!",
                "I'm currently editing for another creator right now and have room for another, so I'd love to finish a quick 15-20 second edit "
                "of this and send it your way.\n\nJust reply \"sure\" and it's yours.\n\nIf you've got editing covered, no worries!",
                "I'm currently editing for another creator right now and have room for another, and I'd like to cut a 15-20 second edit of one of yours.\n\n"
                "Just reply \"sure\" and I'll send it over.\n\nIf you've got editing covered, no worries!"]
-BEST_CLOSE_HIRING = ("I'm currently editing for another creator right now and have room for another. Are you still looking? "
+BEST_CLOSE_HIRING = ("I'm working with another creator right now and have room for one more. Are you still looking? "
                      "Happy to cut a 15-20 second edit of one of yours first so you can see how I work.\n\nIf you've already found someone, no worries!")
-def best_close(lead):
+def _with(t):
+    """'working with' a creator, never 'editing for' / 'working for' one (also fixes saved copies of the closing)"""
+    t = re.sub(r"\bI'?m (currently )?(editing|working) for (another|a|one) creator", r"I'm working with \3 creator", t or '')
+    return re.sub(r"\bI (edit|work)( long-?form)? for (another|a|one) creator", lambda m: "I work with " + m.group(3) + " creator" + (" on long-form" if m.group(2) else ''), t)
+_BUSY_LINE = re.compile(r"I'm working with (another|a|one) creator right now and have room for (one more|another)(, so just|\. Just| so just) reply", re.I)
+def _busy(t):
+    """your Setup switch: the 'working with another creator' line goes out only while you really have a client"""
+    if C.load_settings().get('have_client', True) is not False: return t
+    t = _BUSY_LINE.sub('Just reply', t)
+    return re.sub(r"I'm working with (another|a|one) creator right now and have room for (one more|another)\. ?", '', t)
+def best_close(lead): return _busy(_best_close(lead))
+def _best_close(lead):
     """your own closing, word for word (edit docs/best_closing.txt, best_closing_selfie.txt or best_closing_hiring.txt to change it)"""
-    if situation(lead)['awareness'].startswith('hiring'): return _doc('best_closing_hiring.txt').strip() or BEST_CLOSE_HIRING
-    if _img_mode(lead) == 'selfie': return _doc('best_closing_selfie.txt').strip() or BEST_CLOSE_SELFIE
-    return _doc('best_closing.txt').strip() or BEST_CLOSE
+    if situation(lead)['awareness'].startswith('hiring'): return _with(_doc('best_closing_hiring.txt').strip() or BEST_CLOSE_HIRING)
+    if _img_mode(lead) == 'selfie': return _with(_doc('best_closing_selfie.txt').strip() or BEST_CLOSE_SELFIE)
+    return _with(_doc('best_closing.txt').strip() or BEST_CLOSE)
 def fit_picture(lead, body):
     """you switched between frame and selfie after writing: swap the closing (and the Premiere line) so the email matches the picture"""
     b = (body or '').replace('So I pulled it up in Premiere:\n\n', '')
-    for c in [BEST_CLOSE, _doc('best_closing.txt').strip(), _doc('best_closing_selfie.txt').strip()] + _OLD_CLOSES:
+    for c in [BEST_CLOSE, _doc('best_closing.txt').strip(), _doc('best_closing_selfie.txt').strip(), _with(_doc('best_closing.txt').strip()), _with(_doc('best_closing_selfie.txt').strip())] + _OLD_CLOSES:
         if c and c in b: return b.replace(c, best_close(lead))
+        if c and _busy(c) in b and _busy(c) != c: return b.replace(_busy(c), best_close(lead))
     return body
 
 def best_body(lead, opener):
@@ -173,7 +212,7 @@ VOICE = ("VOICE (applies to everything you write for Ritch): upbeat, warm and hu
   "never over the top or salesy. The mood to match, word for word in spirit:\n"
   "<<Hey Sarah,\nJust watched your cute house video, I love how you leave little gaps for the swish and beep parts so kids can shout along.\n[IMAGE]\n"
   "There's some specific stuff in this video I can see working really well with my editing. Mind if I send over a quick 15-20 second edit showing how it'd look?\n"
-  "I'm editing for another creator right now and have room for one more, so just reply \"sure\" and I'll send it over.\nIf you've got editing covered, no worries!>>\n"
+  "I'm working with another creator right now and have room for one more, so just reply \"sure\" and I'll send it over.\nIf you've got editing covered, no worries!>>\n"
   "Bad (too dead): 'The wheels on the bus song in your video leaves room for the swish and beep parts, so it's easy for kids to join in.' "
   "That describes the video like a report. Always react to it like a person.\n")
 
@@ -211,9 +250,19 @@ def build_prompt(lead, mode='OPEN', extra='', style='ask'):
         'their_email': lead.get('email') or '', 'other_contacts': (lead.get('contacts') or '')[:300],
         'latest_video_transcript_excerpt': lead.get('transcript') or '(not available, go off the title)',
     }
-    if style == 'best': facts['SITUATION'] = situation(lead)
+    if style in ('best', 'deep'): facts['SITUATION'] = situation(lead)
+    if style == 'deep':
+        R = lead.get('research') or {}; b = R.get('brief') or {}
+        keys = ('summary', 'journey', 'change_over_time', 'viewers_say', 'strengths', 'personality', 'curiosity_line') + (('best_moment',) if deep_times() else ())
+        facts['RESEARCH_BRIEF (from going through their channel)'] = {k: b.get(k) for k in keys if b.get(k)}
+        cm = R.get('comments') or {}
+        vc = [c.get('text') for c in (cm.get('asks') or []) + (cm.get('editing_praise') or []) + (cm.get('complaints') or [])][:6]
+        if vc: facts['viewer_comments (latest video: requests, praise, complaints)'] = vc
+        if cm.get('positive'): facts['happy_comments_count (of ' + str(cm.get('read') or '?') + ' read)'] = cm['positive']
+        if not b.get('curiosity_line') and b.get('leverage_point'): facts['RESEARCH_BRIEF (from going through their channel)']['leverage_point (hint at it lightly and kindly, never as a flaw)'] = b['leverage_point']
+        facts['videos_read'] = [f"{v.get('group')}: {v.get('title')}" for v in (R.get('videos') or [])]
     return (_master(COLD_SECTIONS) + "\n\n" +   # the outreach doc's cold-email ideas are written into the STYLE below (saves ~5k tokens)
-        "\n\n=====\n" + VOICE + "TASK: COLD OUTREACH EMAIL (they are not hiring). CAPACITY MODE: " + mode + ".\nSTYLE: " + STYLES.get(style, STYLES['ask']) + "\n"
+        "\n\n=====\n" + VOICE + "TASK: COLD OUTREACH EMAIL (they are not hiring). CAPACITY MODE: " + mode + ".\nSTYLE: " + (STYLES['deep'].replace('TIMES_RULE', _TIMES_ON if deep_times() else _TIMES_OFF) if style == 'deep' else STYLES.get(style, STYLES['ask'])) + "\n"
         "Lead facts (real, use only these, never invent):\n" + json.dumps(facts, ensure_ascii=False, indent=1) +
         "\nThe specific detail must come from their latest video: if the transcript excerpt is there, tie it to ONE real moment, habit or point from it "
         "(paraphrase, never invent anything not in it). Generic praise ('love your content', 'great videos') is banned. Readable in 10 seconds. "
@@ -226,7 +275,7 @@ def build_prompt(lead, mode='OPEN', extra='', style='ask'):
         + (("A pic of their video on Ritch's monitor goes where you put [IMAGE].\n" if _img_mode(lead) != 'frame' else
              "PICTURE OVERRIDE: the picture is just a still frame from their video (no monitor, no selfie). Introduce it as that moment, e.g. 'this bit here:' "
              "or 'especially this part:', never mention a screen or monitor. Still put [IMAGE] alone on its own line.\n") if style in ('ask', 'proof') else '') +
-        _winners() + "Reply ONLY with JSON: {\"subject\": \"...\", " + ('\"subjects\": [\"\", \"\", \"\"], ' if style == 'best' else '') + "\"body\": \"...\", \"first_name\": \"\", \"name_evidence\": \"\"}")
+        _winners() + "Reply ONLY with JSON: {\"subject\": \"...\", " + ('\"subjects\": [\"\", \"\", \"\"], ' if style in ('best', 'deep') else '') + "\"body\": \"...\", " + ('\"sources\": [{\"claim\": \"\", \"video\": \"\"}], ' if style == 'deep' else '') + "\"first_name\": \"\", \"name_evidence\": \"\"}")
 
 NAME_RULES = ("FIRST NAME: work out the channel owner's real first name from the evidence (channel name like 'Rick Shiels Golf', 'I'm Sarah' in the about text, "
               "sign-offs, the email address like craig@..., 'Coach X'/'Dr. X' where X is clearly a first name, names in video titles). "
@@ -253,7 +302,7 @@ def _parse(txt):
     try:
         d = json.loads(m.group(0))
         if d.get('subject') and d.get('body'):
-            return {'subject': d['subject'].strip(), 'body': d['body'].strip(), 'first_name': (d.get('first_name') or '').strip(), 'name_evidence': d.get('name_evidence') or '', 'subjects': [str(x).strip() for x in (d.get('subjects') or []) if str(x).strip()]}
+            return {'subject': d['subject'].strip(), 'body': d['body'].strip(), 'first_name': (d.get('first_name') or '').strip(), 'name_evidence': d.get('name_evidence') or '', 'subjects': [str(x).strip() for x in (d.get('subjects') or []) if str(x).strip()], 'sources': [s for s in (d.get('sources') or []) if isinstance(s, dict) and s.get('claim')][:6]}
     except Exception: return None
 
 # ---------------- engines ----------------
@@ -273,34 +322,82 @@ def _claude_cli():
         if c and os.path.exists(c): return c
     return None
 
-def claude_status():
-    """installed + logged in? (quick, no tokens used)"""
+_SIGNIN_MSG = "Claude is signed out on this PC (it's separate from the Claude app), so emails use the plain template. Click Sign in to Claude at the top of SwipeReach."
+def _signin_file(): return os.path.join(C.DATA, 'claude_signin.json')
+def signin_needed(on=None):
+    """remembers 'Claude is signed out' (also across restarts) so the app says so up front and stops waiting on Claude for every lead"""
+    if on is None:
+        if 'signin' not in _CLI:
+            try: _CLI['signin'] = bool(json.load(open(_signin_file(), encoding='utf-8')).get('needed'))
+            except Exception: _CLI['signin'] = False
+        return _CLI['signin']
+    if _CLI.get('signin') == on and on is False: return on
+    _CLI['signin'] = on; _CLI.pop('status', None)
+    try:
+        if on: json.dump({'needed': True, 't': time.time()}, open(_signin_file(), 'w', encoding='utf-8'))
+        elif os.path.exists(_signin_file()): os.remove(_signin_file())
+    except Exception: pass
+    return on
+
+def _cl_env():
+    env = dict(os.environ); env.pop('ANTHROPIC_API_KEY', None)   # force your Pro login, never a paid key
+    return env
+
+def claude_status(fresh=False):
+    """installed + signed in? Uses 'claude auth status' (reads the saved login, no tokens used). After a real 'signed out'
+    failure it keeps saying so until a tiny test call works again (auth status alone can't see a dead login)."""
     exe = claude_cli()
     if not exe: return {'installed': False, 'ok': False}
-    c = _CLI.get('status')
-    if c and c[0] == exe and time.time() - c[1] < 900: return c[2]   # starting claude just to check costs 1-2 s: check every 15 min, not every click
+    c = _CLI.get('status'); ttl = 15 if signin_needed() else 900
+    if not fresh and c and c[0] == exe and time.time() - c[1] < ttl: return c[2]
+    r = {'installed': True, 'ok': True, 'signin': False}
     try:
-        p = subprocess.run([exe, '--version'], capture_output=True, text=True, timeout=20, creationflags=NOFLAGS)
-        r = {'installed': True, 'ok': p.returncode == 0, 'version': (p.stdout or '').strip()[:40]}
-        if r['ok']: _CLI['status'] = (exe, time.time(), r)
-        return r
-    except Exception as e: return {'installed': True, 'ok': False, 'error': str(e)}
+        p = subprocess.run([exe, 'auth', 'status'], capture_output=True, text=True, timeout=15, creationflags=NOFLAGS, env=_cl_env(), cwd=C.DATA)
+        out = (p.stdout or '').strip(); d = None
+        if '{' in out:
+            try: d = json.loads(out[out.index('{'):out.rindex('}') + 1])
+            except Exception: d = None
+        if d is not None:
+            meth = str(d.get('authMethod') or '').lower()
+            if d.get('loggedIn') is False or meth == 'none': r.update(ok=False, signin=True)
+            r['account'] = d.get('email') or d.get('account') or ''
+        elif p.returncode == 1 and re.search(r'(?i)not (logged|signed) in|log ?in', (p.stderr or '') + out): r.update(ok=False, signin=True)
+    except Exception: pass   # older Claude without 'auth status': go by real calls only
+    if r['ok'] and signin_needed():   # it failed for real before: one tiny Haiku call tells us if the new login works
+        try: ask_claude('Reply with the single word OK.', timeout=60, light=True, probe=True); signin_needed(False)
+        except Exception as e:
+            if signin_needed(): r.update(ok=False, signin=True)
+            else: r['error'] = str(e)[:200]
+    _CLI['status'] = (exe, time.time(), r)
+    return r
 
 def install_claude():
-    """opens a visible window: official installer, then 'claude' so you can log in with Pro"""
+    """Sign in to Claude: opens a small window that runs 'claude auth login' (a browser tab opens, you click Authorize, the window
+    closes by itself). Installs Claude first only if it isn't there yet. Older Claude: falls back to the /login screen."""
     if os.name != 'nt': raise RuntimeError('Windows only')
-    ps = "irm https://claude.ai/install.ps1 | iex; $env:Path += ';' + $env:USERPROFILE + '\\.local\\bin'; Write-Host ''; Write-Host 'Now log in with your Claude Pro account. Type /exit when done.' -Fore Green; claude"
-    subprocess.Popen(['cmd', '/c', 'start', 'Install Claude', 'powershell', '-NoExit', '-ExecutionPolicy', 'Bypass', '-Command', ps])
+    _CLI.pop('status', None); _CL_OFF[0] = 0; _CLI['lasttry'] = 0
+    say = "Write-Host ''; Write-Host 'Type /login and press Enter, sign in with your Claude Pro account in the browser, then type /exit and close this window.' -Fore Green; "
+    exe = claude_cli()
+    q = lambda x: "'" + x.replace("'", "''") + "'"
+    login = ("Write-Host 'Signing in to Claude for SwipeReach. A browser tab opens: pick your Claude Pro account and click Authorize.' -Fore Green; "
+             "& $c auth login --claudeai; if ($LASTEXITCODE -eq 0) { Write-Host 'Signed in. You can go back to SwipeReach (this window closes itself).' -Fore Green; Start-Sleep 4; exit } "
+             "else { " + say + "& $c }")
+    if exe: ps = "$c = " + q(exe) + "; " + login
+    else: ps = ("irm https://claude.ai/install.ps1 | iex; $env:Path += ';' + $env:USERPROFILE + '\\.local\\bin'; "
+                "$c = (Get-Command claude -ErrorAction SilentlyContinue).Source; if (-not $c) { $c = $env:USERPROFILE + '\\.local\\bin\\claude.exe' }; " + login)
+    subprocess.Popen(['cmd', '/c', 'start', 'Sign in to Claude', 'powershell', '-NoExit', '-ExecutionPolicy', 'Bypass', '-Command', ps])
     return True
 
 LIGHT_MODEL = 'claude-haiku-5-5'   # small lookups (first names): Haiku is plenty and far lighter on your limits
 SYSTEM = "You write and analyse cold outreach for Ritch, a long-form video editor. Follow the user's instructions exactly and reply only in the format asked for."
 _CL_OFF = [0.0]
-def ask_claude(prompt, timeout=180, light=False):
+def ask_claude(prompt, timeout=180, light=False, probe=False):
+    if not probe and signin_needed() and time.time() - _CLI.get('lasttry', 0) < 60: raise RuntimeError(_SIGNIN_MSG)   # known signed out: answer at once, no 2-5 s wait per lead
+    _CLI['lasttry'] = time.time()
     if time.time() < _CL_OFF[0]: raise RuntimeError("Claude's Pro limit is used up for now (it resets after a few hours)")   # don't wait on it again and again
     exe = claude_cli()
     if not exe: raise RuntimeError('Claude not installed yet (Setup > Install Claude)')
-    env = dict(os.environ); env.pop('ANTHROPIC_API_KEY', None)   # force your Pro login, never a paid key
+    env = _cl_env()
     # lean call: our own short system prompt instead of Claude Code's big one, no tools, no MCP servers, no skills, no saved session,
     # one turn. Same answer quality, a fraction of the tokens per email.
     args = [exe, '-p', '--model', LIGHT_MODEL if light else CLAUDE_MODEL, '--output-format', 'text', '--system-prompt', SYSTEM, '--tools', '',
@@ -312,11 +409,42 @@ def ask_claude(prompt, timeout=180, light=False):
         p = run(args[:args.index('--system-prompt')])   # older Claude install: plain call still works
     if p.returncode != 0:
         m = (p.stderr or p.stdout or 'claude failed').strip()
-        if re.search(r'(?i)usage limit|limit reached|rate.?limit|quota|out of (credits|usage)|5-hour|weekly limit', m): m = "Claude's Pro limit is used up for now (it resets after a few hours)"; _CL_OFF[0] = time.time() + 1800
-        elif re.search(r'(?i)log ?in|auth|credential', m): m = 'Claude needs you to log in: Setup > Install Claude (it opens the login)'
-        raise RuntimeError(m[:300])
+        if re.search(r'(?i)usage limit|limit reached|rate.?limit|quota|out of (credits|usage)|5-hour|weekly limit', m): m = "Claude's Pro limit is used up for now (it resets after a few hours)"; _CL_OFF[0] = time.time() + 1800; signin_needed(False)
+        elif re.search(r'(?i)not logged in|please (run )?/?log ?in|invalid api key|oauth (token|session) (has )?expired|failed to authenticate|could not be refreshed|credentials? (not found|missing|expired)', m):
+            m = _SIGNIN_MSG + ' Claude said: ' + m[:120]; signin_needed(True)
+        else: m = 'Claude said: ' + m   # the real message, never a guess
+        _ailog('claude call failed (exit ' + str(p.returncode) + '): ' + (p.stderr or p.stdout or '').strip()[:500])
+        raise RuntimeError(m[:400])
+    if signin_needed() and not probe: signin_needed(False)
     return p.stdout
 
+def api_key():
+    return (C.load_settings().get('anthropic_key') or os.environ.get('ANTHROPIC_API_KEY') or '').strip()
+def ask_api(prompt, timeout=180, light=False):
+    """backup engine: your own Anthropic API key (Setup > Backup AI). Same models, billed to the key, not your Pro plan."""
+    k = api_key()
+    if not k: raise RuntimeError('no backup API key (Setup > Backup AI)')
+    ensure('anthropic'); import anthropic
+    cl = anthropic.Anthropic(api_key=k, timeout=timeout, max_retries=1)
+    try:
+        r = cl.messages.create(model=LIGHT_MODEL if light else CLAUDE_MODEL, max_tokens=8000, system=SYSTEM,
+                               output_config={'effort': 'low' if light else 'medium'}, messages=[{'role': 'user', 'content': prompt}])
+    except anthropic.AuthenticationError: raise RuntimeError('the backup API key was rejected (check it in Setup > Backup AI)')
+    except anthropic.PermissionDeniedError: raise RuntimeError('the backup API key has no access to this model')
+    except anthropic.RateLimitError: raise RuntimeError('the backup API key hit its rate limit, try again in a minute')
+    except anthropic.APIStatusError as e: raise RuntimeError(f'backup API error {e.status_code}: {str(e.message)[:160]}')
+    except anthropic.APIConnectionError: raise RuntimeError('no internet connection for the backup API')
+    if r.stop_reason == 'refusal': raise RuntimeError('the backup API declined this one')
+    return ''.join(b.text for b in r.content if b.type == 'text')
+ENGINE_NAMES = {'claude': 'Claude Sonnet (your Pro plan)', 'api': 'Claude Sonnet (backup API key)', 'ollama': 'Ollama (local)', 'template': 'No-AI template', 'no-ai': 'No AI'}
+def ask_ai(prompt, timeout=180, light=False):
+    """Claude on your plan, then your backup API key. Returns (text, engine). Raises with every reason when both fail (never silent)."""
+    errs = []
+    for e, f in (('claude', ask_claude), ('api', ask_api)):
+        if e == 'api' and not api_key(): continue
+        try: return f(prompt, timeout=timeout, light=light), e
+        except Exception as x: errs.append(f'{e}: {x}')
+    raise RuntimeError('; '.join(errs) or 'no AI available')
 def ask_ollama(prompt, model=None, timeout=240):
     model = model or C.load_settings().get('ollama_model') or 'llama3.1:8b'
     req = urllib.request.Request('http://127.0.0.1:11434/api/generate',
@@ -333,7 +461,61 @@ def _short_title(t):
     if not t or len(t) > 38 or len(t.split()) > 7 or (sum(c.isupper() for c in t) > len(t) * 0.5 and len(t) > 8): return None
     return t
 
+def _pick(lead, opts, salt=''):
+    """same lead -> same choice, different leads -> different wording (so emails don't look templated)"""
+    import hashlib
+    h = int(hashlib.md5(((lead.get('channel_id') or '') + salt).encode()).hexdigest(), 16)
+    return opts[h % len(opts)]
+def _topic(lead):
+    st = _short_title((lead.get('latest_video') or {}).get('title'))
+    return st
+def warm_opener(lead):
+    """no-AI opener in Josh's order (praise, insight, curiosity), each line chosen from what the research really found. Returns (text, sources)."""
+    R = lead.get('research') or {}; b = R.get('brief') or {}; L = b.get('_local') or {}; M = R.get('measure') or {}; CM = R.get('comments') or {}
+    st = _topic(lead); vid = f'"{st}" video' if st else 'latest video'; src = []
+    lv = (lead.get('latest_video') or {}).get('title') or 'their latest video'
+    # 1) praise: a warm viewer reaction, with the comments when they back it up
+    if CM.get('asks'):
+        p = _pick(lead, [f"Just watched your {vid} and really enjoyed it, no wonder the comments are already asking for more.",
+                         f"Your {vid} was such a good watch, and I can see why people in the comments want more of it."], 'p')
+        src.append({'claim': 'the comments are asking for more', 'video': lv})
+    elif CM.get('editing_praise') or L.get('positive', 0) >= 5:
+        p = _pick(lead, [f"Just watched your {vid} and really enjoyed it, I can see why the comments are loving it.",
+                         f"Your {vid} was such a good watch, the comments are full of people loving it too."], 'p')
+        src.append({'claim': 'the comments are loving it', 'video': lv})
+    else:
+        p = _pick(lead, [f"Just watched your {vid} and really enjoyed it.", f"Your {vid} was such a good watch.",
+                         f"Just caught your {vid}, really enjoyed that one."], 'p')
+    # 2) insight, with one casual hint that you've seen more than one video
+    lead_in = _pick(lead, ["Ended up going down a rabbit hole on your channel after,", "Went back to some of your older stuff too,",
+                           "Had a look back through some of your older videos too,"], 'i')
+    ch = L.get('change') or ''; pop = _short_title(L.get('popular_title') or '')
+    if ch == 'shorter': i = f"{lead_in} crazy seeing how much tighter the newer ones are compared to the early days."
+    elif ch == 'longer': i = f"{lead_in} cool seeing how much deeper the newer ones go compared to the early videos."
+    elif ch == 'grown': i = f"{lead_in} crazy seeing how far the channel has come since the early videos."
+    elif pop: i = f"{lead_in} and I can totally see why {pop} took off."
+    else: i = f"{lead_in} love seeing how much the channel has grown."
+    if ch or pop: src.append({'claim': i.split(',', 1)[-1].strip(), 'video': 'channel history' if ch else (L.get('popular_title') or '')})
+    # 3) curiosity: a soft idea for what they'd gain, from what the captions measured
+    ta = M.get('topic_at') or 0; tp = st.lower() if st else 'main'
+    if ta and ta >= 60: idea = f"getting to the {tp} part a little sooner"
+    elif M.get('greeting_intro'): idea = "jumping straight into the good stuff in the first few seconds"
+    elif (M.get('dead_air_count') or 0) >= 3: idea = "tightening up a few of the pauses"
+    elif (M.get('ums_per_min') or 0) >= 3: idea = "a slightly snappier cut"
+    elif CM.get('complaints'): idea = "evening out the audio a little"
+    else: idea = "a punchier first 30 seconds"
+    c = _pick(lead, [f"I could see {idea} pulling even more people in.", f"I think there's a chance {idea} could make it hit even harder.",
+                     f"I could see {idea} keeping even more people watching to the end."], 'c')
+    if M: src.append({'claim': idea, 'video': lv + ' (measured from its captions)'})
+    return p + ' ' + i + ' ' + c, src
 def template(lead):
+    """no AI: with research, the warm three-part opener built from what it found (see warm_opener); without, a plain warm line."""
+    R = lead.get('research') or {}
+    if R.get('brief') or R.get('measure') or R.get('videos'):
+        op, src = warm_opener(lead); st = _topic(lead)
+        return {'subject': (f'your {st.lower()} video' if st and not re.search(r'\d|\?', st) else 'your latest video'), 'body': best_body(lead, op), 'sources': src, 'from_research': True}
+    return _template_plain(lead)
+def _template_plain(lead):
     """no AI (Claude limit reached, offline...): still a ready-to-send email in your voice, with your exact closing.
     Long or messy titles are NOT quoted (that reads robotic): it just says 'your latest video'."""
     st = _short_title((lead.get('latest_video') or {}).get('title'))
@@ -344,20 +526,28 @@ def write_email(lead, mode='OPEN', extra='', engine='auto', style='ask'):
     """returns {'subject','body','engine','issues','warning','transcript'}"""
     if engine != 'template': lead_transcript(lead)
     prompt = build_prompt(lead, mode, extra, style); errs = []
-    order = {'auto': ['claude', 'ollama'], 'claude': ['claude'], 'ollama': ['ollama'], 'template': []}[engine]
+    order = {'auto': ['claude'] + (['api'] if api_key() else []) + ['ollama'], 'claude': ['claude'], 'api': ['api'], 'ollama': ['ollama'], 'template': []}[engine]
     for e in order:
         try:
-            d = _parse(ask_claude(prompt) if e == 'claude' else ask_ollama(prompt))
+            d = _parse(ask_claude(prompt) if e == 'claude' else ask_api(prompt) if e == 'api' else ask_ollama(prompt))
             if d:
                 d['body'] = fix(d['body']); d['subject'] = fix(d['subject'])
-                if style == 'best':   # Claude wrote only the opener: your greeting, picture and closing go around it
+                if style in ('best', 'deep'):   # Claude wrote only the opener: your greeting, picture and closing go around it
                     if d.get('first_name') and not lead.get('first_name'): lead = dict(lead, first_name=d['first_name'])
                     d['body'] = best_body(lead, d['body'])
                     d['subjects'] = [fix(str(x)) for x in (d.get('subjects') or []) if x][:3] or [d['subject']]
                 d.update(engine=e, issues=check(d['subject'], d['body'], lead, style), warning='; '.join(errs), transcript=bool(lead.get('transcript')), style=style); return d
             errs.append(e + ': unreadable reply')
         except Exception as x: errs.append(f'{e}: {x}')
-    d = template(lead); d.update(engine='template', issues=[], warning='; '.join(errs), style='best'); return d
+    _ailog(f"{lead.get('title') or lead.get('channel_id')}: AI didn't write it, used the template. " + ('; '.join(errs) or 'no AI engine chosen'))
+    d = template(lead); d.update(engine='template', issues=check(d['subject'], d['body'], lead, 'deep' if d.get('from_research') else 'best'), warning='; '.join(errs) or 'no AI engine chosen', style='deep' if d.get('from_research') else 'best'); return d
+
+def _ailog(msg):
+    """logs/ai.log: why an email fell back to the no-AI template (Claude limit, not logged in, offline...)"""
+    try:
+        d = os.path.join(HERE, 'logs'); os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, 'ai.log'), 'a', encoding='utf-8') as f: f.write(time.strftime('%Y-%m-%d %H:%M:%S ') + msg[:600] + '\n')
+    except Exception: pass
 
 # ---------------- master-doc rule checker ----------------
 BANNED = [(r'no pressure', '"no pressure" is banned'), (r'wishing you the best', '"wishing you the best" is banned'),
@@ -369,7 +559,7 @@ BANNED = [(r'no pressure', '"no pressure" is banned'), (r'wishing you the best',
           (r"\bedit\w* (long-?form )?(educational|documentary|talking[- ]head|vlog|gaming|strategy[- ]gaming|commentary)\b[^.]{0,40}\bfor (a|one|another) (creator|client|channel)", 'keep your client vague: "I edit long-form videos for a creator"'),
           (r'\b\d+(\.\d+)?\s*%|\bgrew (a|the|my)\b|\b\d+k views\b|increase(d)? (your )?(views|retention)|maximi[sz]e retention', 'no outcome/view claims'),
           (r'^(best|cheers|thanks|regards)?,?\s*\n?\s*ritch\s*$', 'no sign-off (signature is automatic)')]
-LIMITS = {'best': (40, 120, 'best-of-both ~70-100 words'), 'flick': (70, 160, 'Flick-style ~120 words'), 'ask': (25, 60, 'ask-first ~45 words'), 'proof': (30, 75, 'cold ~55, under ~70 words'), 'warm': (35, 95, 'warm email 50-90 words'),
+LIMITS = {'best': (40, 120, 'best-of-both ~70-100 words'), 'deep': (70, 125, 'deep research ~100 words, under 120'), 'flick': (70, 160, 'Flick-style ~120 words'), 'ask': (25, 60, 'ask-first ~45 words'), 'proof': (30, 75, 'cold ~55, under ~70 words'), 'warm': (35, 95, 'warm email 50-90 words'),
           'dm': (12, 45, 'warm DM ~35 words'), 'followup': (3, 40, 'follow-up under 2 sentences')}
 def fix(t):  # silent safe fixes
     return re.sub(r'\s*[\u2014\u2013]\s*', ', ', t or '').replace(' ,', ',')
@@ -394,7 +584,17 @@ def check(subject, body, lead=None, style='ask'):
     if len(links) > 2: out.append(f'{len(links)} links (one, two max)')
     if style == 'proof' and not links: out.append('add one matching sample link')
     if style == 'ask' and links: out.append('ask-first has no links')
-    if style in ('ask', 'proof', 'flick', 'best') and not re.search(r'\?|reply|👍|sure', body[-260:], re.I): out.append('end with one easy ask')
+    if style in ('best', 'deep') and links: out.append('no links in a first cold email (send samples once they reply)')
+    if style in ('ask', 'proof', 'best', 'deep', 'flick'):   # course rules for cold emails
+        if re.search(r'\$\s?\d|\b\d+\s?(usd|dollars|bucks)\b|\bmy rates?\b|\bper video\b', body, re.I): out.append('no price in a cold email (talk price once they reply)')
+        if re.search(r"\b(available immediately|hope this isn'?t too much|sorry to bother|sorry for (the|this) (long )?email|i know you'?re (very |really )?busy|any chance you'?d|i'?d really appreciate (it|any)|please (consider|give me a chance)|desperate)\b", body, re.I):
+            out.append('sounds needy (cut the apology / "available immediately")')
+    if style == 'deep':
+        if not deep_times() and re.search(r'\b\d{1,2}:\d{2}\b', body + ' ' + (subject or '')): out.append('timestamp in a deep research email (they are off in Setup)')
+        if body.count('?') > 1: out.append('one question only (the ask)')
+        if subject and re.search(r'\d|\?', subject): out.append('subject: no numbers or question mark')
+        if re.search(r'\b(3|three|9|nine) (most )?(popular|recent|oldest|newest|of your) |\b(checked|researched|analy[sz]ed|studied) (out )?(\w+ )?(of )?your (videos|channel)\b', body, re.I): out.append("don't say you checked their videos, show it")
+    if style in ('ask', 'proof', 'flick', 'best', 'deep') and not re.search(r'\?|reply|👍|sure', body[-260:], re.I): out.append('end with one easy ask')
     if style == 'flick' and re.search(r'\{(name|niche|compliment|video)\}', body): out.append('a field is still empty')
     if lead and re.search(r'\bstart right away\b', body, re.I) and C.load_settings().get('capacity', 'OPEN') != 'OPEN':
         out.append('"start right away" only in OPEN mode')
@@ -507,27 +707,75 @@ def _flog(msg):
         with open(fp, 'a', encoding='utf-8') as f: f.write(time.strftime('%Y-%m-%d %H:%M:%S ') + msg[-600:] + '\n')
     except Exception: pass
 
+# Since late 2025 YouTube only hands full-quality, readable video links to yt-dlp when it can run YouTube's JavaScript.
+# Without a JS runtime (Deno, or Node 20+) links come back limited and the frame reads get 403 Forbidden.
+_JS = {}
+def _jsrt(yd=None):
+    """extra yt-dlp args that point it at Deno (preferred) or Node. [] if neither is here, or this yt-dlp is too old for the flag."""
+    if 'a' in _JS: return list(_JS['a'])
+    a = []
+    dn = _tool('deno'); nd = shutil.which('node')
+    if dn: a = ['--js-runtimes', 'deno:' + dn]
+    elif nd: a = ['--js-runtimes', 'node:' + nd]
+    if a and yd:
+        try:
+            h = subprocess.run([yd, '--help'], capture_output=True, text=True, timeout=30, creationflags=NOFLAGS).stdout or ''
+            if '--js-runtimes' not in h: a = []
+        except Exception: pass
+    _JS['a'] = a
+    return list(a)
+
+def js_helper_status():
+    """for Setup: can YouTube frames work? (Deno/Node present)"""
+    st = _JS.get('get') or {}
+    return {'deno': bool(_tool('deno')), 'node': bool(shutil.which('node')), 'getting': st.get('state') == 'getting', 'error': st.get('error', '')}
+
+def get_js_helper():
+    """Setup > Video stills > Get helper: downloads Deno (official GitHub release, SHA-256 checked) next to yt-dlp. ~43 MB, runs in the background."""
+    if _tool('deno'): return {'ok': True}
+    if (_JS.get('get') or {}).get('state') == 'getting': return {'ok': True, 'getting': True}
+    if os.name != 'nt': return {'error': 'Windows only'}
+    _JS['get'] = {'state': 'getting'}
+    def run():
+        import zipfile, hashlib, tempfile
+        try:
+            base = 'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip'
+            ua = {'User-Agent': 'SwipeReach'}
+            data = urllib.request.urlopen(urllib.request.Request(base, headers=ua), timeout=300).read()
+            want = re.search(r'[0-9a-fA-F]{64}', urllib.request.urlopen(urllib.request.Request(base + '.sha256sum', headers=ua), timeout=60).read().decode('utf-8', 'ignore'))
+            if not want or hashlib.sha256(data).hexdigest().lower() != want.group(0).lower(): raise RuntimeError('download check failed, try again')
+            dest = os.path.join(os.path.dirname(HERE), 'bin')   # same places _tool() looks: C:\ZXP\bin, else the data folder
+            try: os.makedirs(dest, exist_ok=True); open(os.path.join(dest, '.w'), 'w').close(); os.remove(os.path.join(dest, '.w'))
+            except Exception: dest = os.path.join(C.DATA, 'bin'); os.makedirs(dest, exist_ok=True)
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                tmp = os.path.join(dest, 'deno.exe.part'); open(tmp, 'wb').write(z.read('deno.exe')); os.replace(tmp, os.path.join(dest, 'deno.exe'))
+            _JS.pop('a', None); _SFAIL.clear(); _FBLOCK.clear(); _JS['get'] = {'state': 'done'}
+        except Exception as e:
+            _JS['get'] = {'state': 'error', 'error': str(e)[:200]}
+    _th.Thread(target=run, daemon=True).start()
+    return {'ok': True, 'getting': True}
+
 _YT_UPDATED = [False]
 def _ytdlp_cmds():
     """yt-dlp breaks whenever YouTube changes: try the bundled exe, and if it fails, the always-current pip version
     (installed/updated automatically into the app's Python) and a self-updated exe"""
     import sys
     out = []; yd = _tool('yt-dlp')
-    if yd: out.append([yd])
+    if yd: out.append([yd] + _jsrt(yd))
     def py():
         exe = sys.executable
         if exe.lower().endswith('pythonw.exe'): exe = exe[:-11] + 'python.exe'
         if not _YT_UPDATED[0] and not getattr(sys, 'frozen', False):   # update yt-dlp in the background (never makes you wait); the next try uses the fresh one
             _YT_UPDATED[0] = True
             def upd():
-                try: subprocess.run([exe, '-m', 'pip', 'install', '-U', '-q', '--disable-pip-version-check', 'yt-dlp'], capture_output=True, timeout=300, creationflags=NOFLAGS)
+                try: subprocess.run([exe, '-m', 'pip', 'install', '-U', '-q', '--disable-pip-version-check', 'yt-dlp[default]'], capture_output=True, timeout=300, creationflags=NOFLAGS)
                 except Exception: pass
                 if yd:
                     try: subprocess.run([yd, '-U'], capture_output=True, timeout=120, creationflags=NOFLAGS)
                     except Exception: pass
                 _SFAIL.clear()
             _th.Thread(target=upd, daemon=True).start()
-        return [exe, '-m', 'yt_dlp']
+        return [exe, '-m', 'yt_dlp'] + _jsrt()
     class Lazy(list):   # only installs/updates if the bundled exe actually failed
         def __iter__(self):
             yield from list.__iter__(self)
@@ -543,7 +791,7 @@ def real_frame(lead, i=1):
     Skips black / blank moments (fades, title cards). Cached on disk so the editor and the email use the same frame."""
     vid = (lead.get('latest_video') or {}).get('video_id')
     if not vid: return None
-    d = os.path.join(C.DATA, 'frames'); os.makedirs(d, exist_ok=True); out = os.path.join(d, f'{vid}_{i}.jpg')
+    d = os.path.join(C.DATA, 'frames'); os.makedirs(d, exist_ok=True); out = _fpath(lead, i); mt = _moment_t(lead) if i == 1 else None
     if os.path.exists(out) and os.path.getsize(out) > 5000: return open(out, 'rb').read()
     ff = _tool('ffmpeg')
     if not ff: return None
@@ -558,7 +806,7 @@ def real_frame(lead, i=1):
     from PIL import Image, ImageStat
     best = None; tmp = out + f'.{_th.get_ident()}.tmp.jpg'
     for k in range(4):   # try a few nearby moments, keep the first one with real picture in it
-        t = max(5.0, dur * ({1: .22, 2: .48, 3: .72}.get(i, .4) + k * .04))
+        t = (mt + 1 + k * 1.5) if mt is not None else max(5.0, dur * ({1: .22, 2: .48, 3: .72}.get(i, .4) + k * .04))
         r = subprocess.run([ff, '-hide_banner', '-loglevel', 'error'] + hargs + ['-ss', f'{t:.1f}', '-noaccurate_seek', '-skip_frame', 'nokey', '-i', url,
                             '-an', '-sn', '-dn', '-frames:v', '1', '-q:v', '2', '-y', tmp], capture_output=True, timeout=45, creationflags=NOFLAGS)
         if (r.returncode or not os.path.exists(tmp)) and k == 0:   # refused (403 / empty): one quick try letting yt-dlp fetch 2 seconds itself
@@ -607,9 +855,17 @@ def small_jpg(b, w=360):
         o = io.BytesIO(); im.save(o, 'JPEG', quality=82); return o.getvalue()
     except Exception: return b
 
+def _moment_t(lead):
+    """seconds of the research's best moment, if it's in their latest video (the email names it, so the picture shows it)"""
+    bm = ((lead.get('research') or {}).get('brief') or {}).get('best_moment') or {}
+    if bm.get('video_id') and bm.get('video_id') == (lead.get('latest_video') or {}).get('video_id') and isinstance(bm.get('seconds'), int): return bm['seconds']
+    return None
+def _fpath(lead, i):
+    vid = (lead.get('latest_video') or {}).get('video_id'); mt = _moment_t(lead) if i == 1 else None
+    return os.path.join(C.DATA, 'frames', f'{vid}_{i}.jpg' if mt is None else f'{vid}_1m{mt}.jpg')
 def frame_ready(lead, i=1):
     vid = (lead.get('latest_video') or {}).get('video_id')
-    p = os.path.join(C.DATA, 'frames', f'{vid}_{i}.jpg')
+    p = _fpath(lead, i)
     return bool(vid) and os.path.exists(p) and os.path.getsize(p) > 5000
 
 _TB = {}
@@ -903,16 +1159,30 @@ def _gmail_build():
     if not cr or not cr.valid:
         if cr and cr.expired and cr.refresh_token:
             try: cr.refresh(Request())
-            except Exception: cr = None
+            except Exception as e:
+                if not re.search(r'(?i)invalid_grant|expired|revoked|unauthori[sz]ed|invalid_client', str(e)):
+                    raise RuntimeError("Couldn't reach Google to refresh Gmail (internet?): " + str(e)[:120])
+                cr = None
         if cr and cr.valid: pass
         else:
             if not os.path.exists(cs): raise RuntimeError('Gmail not set up: put your Google OAuth client file at ' + cs)
             if not _GM.get('interactive'):   # never pop a Google login from a background check (it would wait forever and block Check Gmail)
-                raise RuntimeError('Gmail needs you to sign in again: Setup > Gmail drafts > Connect')
+                _GM['okc'] = (False, time.time())
+                raise RuntimeError('Gmail is signed out: click Reconnect Gmail at the top of SwipeReach')
             cr = InstalledAppFlow.from_client_secrets_file(cs, SCOPES).run_local_server(port=0, timeout_seconds=300)
         open(tok, 'w').write(cr.to_json())
-    _GM['cr'] = cr
+    _GM['cr'] = cr; _GM['okc'] = (True, time.time())
     return build('gmail', 'v1', credentials=cr, cache_discovery=False)
+
+def gmail_ok():
+    """True / False (signed out) / None (unknown: no internet). Never opens a browser. Cached 10 min."""
+    if not os.path.exists(os.path.join(C.DATA, 'gmail_token.json')): return False
+    c = _GM.get('okc')
+    if c and time.time() - c[1] < 600: return c[0]
+    try: _gmail_build(); return True
+    except Exception as e:
+        if 'signed out' in str(e): return False
+        return None
 
 _EJ = {}
 def email_jpg(path, limit=95_000):
@@ -1011,11 +1281,21 @@ FU_VARIANTS = {   # Ritch's own follow-ups (stage A, no reply yet: 3 max, 1-2-2 
    [lambda n: "Happy to start with a quick trial if that makes it an easier call", lambda n: "Happy to start with a quick trial on a short section if that makes it an easier call"],
    [lambda n: "One last note, if the timing works out down the line, feel free to reach out anytime!\n\n- Ritch", lambda n: "One last note, if the timing works out down the line, feel free to reach out anytime!\n\n- Ritch"]],
 }
-FU_STYLE = {'flick': 'ask', 'best': 'ask'}   # both offered a 15-20 second edit, so the ask-first follow-ups fit
+FU_STYLE = {'flick': 'ask', 'best': 'ask', 'deep': 'ask'}   # both offered a 15-20 second edit, so the ask-first follow-ups fit
 def fu_text(i, name='', style='ask', lead=None):
-    if style == 'best' and lead and situation(lead)['awareness'].startswith('hiring'): style = 'warm'   # that email asked "still looking?"
+    if style in ('best', 'deep') and lead and situation(lead)['awareness'].startswith('hiring'): style = 'warm'   # that email asked "still looking?"
     style = FU_STYLE.get(style, style)
-    return random.choice(FU_VARIANTS.get(style, FU_VARIANTS['ask'])[min(i, 2)])(name if i == 0 else '')
+    t = random.choice(FU_VARIANTS.get(style, FU_VARIANTS['ask'])[min(i, 2)])(name if i == 0 else '')
+    nl = fu_new_line(lead) if i == 1 and style in ('ask', 'proof', 'warm') else ''
+    return (nl + '\n\n' + t) if nl else t
+
+def fu_new_line(lead):
+    """the course: every follow-up adds something new. Follow-up 2 opens with a fresh compliment about a DIFFERENT video,
+    written during the deep research (never 'just following up')"""
+    b = ((lead or {}).get('research') or {}).get('brief') or {}
+    s = re.sub(r'\s+', ' ', str(b.get('followup_line') or '')).strip()
+    if not s or len(s) > 220 or re.search(r'\b(edit|editing|editor)\b', s, re.I): return ''
+    return fix(s)
 FU_TEXT = [lambda n, i=i: fu_text(i, n) for i in range(3)]
 
 def due(lead, now=None):
@@ -1094,12 +1374,30 @@ def _me(svc):
     if 'e' not in _ME: _ME['e'] = svc.users().getProfile(userId='me').execute()['emailAddress'].lower()
     return _ME['e']
 
+_TC = {}   # thread id -> (time, thread) filled by prefetch_threads, used once by thread_info
+def prefetch_threads(ids):
+    """Check Gmail speed-up: fetch many threads in Gmail batch requests (50 per round trip) instead of one call each.
+    Any thread that fails here is simply fetched the normal way later."""
+    ids = [i for i in dict.fromkeys(ids) if i]
+    if len(ids) < 2: return 0
+    svc = gmail(); _me(svc); got = [0]
+    def cb(rid, resp, exc):
+        if exc is None and resp: _TC[rid] = (time.time(), resp); got[0] += 1
+    for k in range(0, len(ids), 50):
+        b = svc.new_batch_http_request(callback=cb)
+        for i in ids[k:k + 50]: b.add(svc.users().threads().get(userId='me', id=i, format='metadata', metadataHeaders=['From', 'Subject']), request_id=i)
+        b.execute()
+    return got[0]
+
 def thread_info(lead):
     """the real state of this lead's Gmail thread: your sent messages (with real send times), their real replies,
     bounces and auto-replies (out of office) ignored, drafts waiting"""
-    svc = gmail(); o = lead.get('outreach') or {}
-    me = _me(svc)
-    t = svc.users().threads().get(userId='me', id=o['thread_id'], format='metadata', metadataHeaders=['From', 'Subject']).execute()
+    o = lead.get('outreach') or {}
+    c = _TC.pop(o['thread_id'], None)
+    if c and time.time() - c[0] < 120 and 'e' in _ME: t = c[1]; me = _ME['e']
+    else:
+        svc = gmail(); me = _me(svc)
+        t = svc.users().threads().get(userId='me', id=o['thread_id'], format='metadata', metadataHeaders=['From', 'Subject']).execute()
     hdr = lambda m, k: next((h['value'] for h in m.get('payload', {}).get('headers', []) if h['name'] == k), '')
     bounced = any(re.search(r'(?i)mailer-daemon|postmaster', hdr(m, 'From')) or re.search(r'(?i)delivery status notification|undeliverable|delivery (has )?failed|address not found', hdr(m, 'Subject'))
                   for m in t['messages'])

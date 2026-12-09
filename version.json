@@ -1,5 +1,5 @@
 {
- "v": 15,
+ "v": 39,
  "files": [
   "sr_app.py",
   "sr_boost.py",
@@ -7,6 +7,7 @@
   "sr_compose.py",
   "sr_core.py",
   "sr_niches.py",
+  "sr_research.py",
   "sr_sheet.py",
   "ui.html"
  ],

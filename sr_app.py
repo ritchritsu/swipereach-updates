@@ -10,10 +10,16 @@ for _n in ('stdout', 'stderr'):
 import json, time, re, threading, shutil, urllib.request, webbrowser, logging, traceback
 import sr_core as C, sr_compose as X, sr_sheet as SH, base64
 import sr_boost as BO
+import sr_research as RS
 import webview
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.makedirs(C.DATA, exist_ok=True)
-logging.basicConfig(filename=os.path.join(C.DATA, 'swipereach.log'), level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+import logging.handlers
+try:   # capped: 2 MB x 2 files, so the log never grows forever
+    _lh = logging.handlers.RotatingFileHandler(os.path.join(C.DATA, 'swipereach.log'), maxBytes=2_000_000, backupCount=1, encoding='utf-8')
+    logging.basicConfig(handlers=[_lh], level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+except Exception:
+    logging.basicConfig(filename=os.path.join(C.DATA, 'swipereach.log'), level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('sr')
 WIN = None
 API = None
@@ -40,6 +46,8 @@ def _push_loop():
         try: WIN.evaluate_js('SR.many([%s])' % ','.join(batch))
         except Exception: pass
 
+WHATSNEW = 26   # bump when the What's new panel gets new items: it shows once per bump
+
 class Api:
     def __init__(self): self.run = None
     def state(self):
@@ -51,15 +59,66 @@ class Api:
         try: due += sum(1 for d in self.dm_followups() if d.get('due'))
         except Exception: pass
         return {'settings': S, 'groups': groups, 'counts': counts, 'total': len(L), 'due': due, 'running': bool(self.run)}
-    def setup_status(self):
-        S = C.load_settings(); cs = X.claude_status()
+    def setup_status(self, fresh=False):
+        S = C.load_settings(); cs = X.claude_status(True) if fresh else X.claude_status()
         ol = False
         try: urllib.request.urlopen('http://127.0.0.1:11434/api/tags', timeout=0.6); ol = True
         except Exception: pass
         return {'claude': cs, 'model': X.CLAUDE_MODEL, 'selfie': bool(S.get('selfie_path') and os.path.exists(S['selfie_path'])),
                 'monitor': bool(S.get('monitor') and len(S['monitor']) == 4),
-                'gmail_client': os.path.exists(os.path.join(C.DATA, 'gmail_client.json')), 'gmail_token': os.path.exists(os.path.join(C.DATA, 'gmail_token.json')),
+                'theme': S.get('theme', 'classic'), 'layout': S.get('layout', 'sidebar'), 'gmail_client': os.path.exists(os.path.join(C.DATA, 'gmail_client.json')), 'gmail_token': os.path.exists(os.path.join(C.DATA, 'gmail_token.json')), 'gmail_ok': X.gmail_ok(), 'js': X.js_helper_status(), 'write_ahead': S.get('write_ahead') is not False, 'deep_times': bool(S.get('deep_times')), 'have_client': S.get('have_client', True) is not False, 'api_key': bool(X.api_key()), 'api_key_hint': ('…' + X.api_key()[-4:]) if X.api_key() else '', 'whatsnew': WHATSNEW, 'whatsnew_seen': int(S.get('whatsnew_seen') or 0), 'researched': any(l.get('research') for l in C.leads_ro()),
                 'ollama': ol, 'capacity': S.get('capacity', 'OPEN'), 'gmail_account': S.get('gmail_account') or X._ME.get('e') or ''}
+    def whatsnew_seen(self, v=None):
+        S = C.load_settings(); S['whatsnew_seen'] = int(v or WHATSNEW); C.save_settings(S); return True
+    def sample_sent(self, cid, on=True):
+        """you sent them the free 15-20 s edit: the next step is a short call, then the price"""
+        l = self._lead(cid)
+        if not l: return {'error': 'lead not found'}
+        self._save(cid, sample_sent=bool(on), sample_sent_at=(C._now().isoformat() if on else None)); return {'ok': True}
+    def health(self):
+        """Setup > Check everything: every engine and sign-in at once, each with what it means and the one fix"""
+        out = []
+        def add(name, ok, msg, fix=''): out.append({'name': name, 'ok': ok, 'msg': msg, 'fix': fix})
+        try:
+            cs = X.claude_status(True)
+            if not cs.get('installed'): add('Claude (your Pro plan)', False, 'Not installed', 'install')
+            elif cs.get('ok'):
+                try: X.ask_claude('Reply with just: OK', timeout=60, light=True, probe=True); add('Claude (your Pro plan)', True, 'Signed in and answering')
+                except Exception as e: add('Claude (your Pro plan)', False, str(e)[:160], 'signin' if X.signin_needed() else '')
+            else: add('Claude (your Pro plan)', False, 'Signed out', 'signin')
+        except Exception as e: add('Claude (your Pro plan)', False, str(e)[:160])
+        if X.api_key():
+            r = self.test_api(); add('Backup API key', bool(r.get('ok')), 'Works' if r.get('ok') else r.get('error', ''), '' if r.get('ok') else 'apikey')
+        else: add('Backup API key', None, 'Not set (optional). Without it, emails fall back to no-AI ones built from the research.', 'apikey')
+        try:
+            g = X.gmail_ok(); add('Gmail', bool(g), 'Connected' if g else 'Signed out: drafts and reply checks are paused', '' if g else 'gmail')
+        except Exception as e: add('Gmail', False, str(e)[:160], 'gmail')
+        q = self.quota()
+        if q.get('error'): add('YouTube', False, q['error'][:160])
+        else:
+            k = (q.get('keys') or [{}])[q.get('active', 0) if q.get('active', 0) < len(q.get('keys') or []) else 0]
+            left = (k.get('quota') or 0) - (k.get('used') or 0)
+            add('YouTube', left > 500, f"{max(left, 0):,} quota units left today" + (f", resets in {q['resets_in_min'] // 60} h" if q.get('resets_in_min') else ''))
+        j = X.js_helper_status(); add('Real video stills', bool(j.get('deno') or j.get('node')), 'Ready' if (j.get('deno') or j.get('node')) else 'Helper missing: emails use YouTube preview pictures', '' if (j.get('deno') or j.get('node')) else 'js')
+        return out
+    def set_api_key(self, k):
+        S = C.load_settings(); S['anthropic_key'] = (k or '').strip(); C.save_settings(S); return True
+    def test_api(self):
+        try: t = X.ask_api('Reply with just: OK', timeout=60, light=True); return {'ok': True, 'reply': (t or '').strip()[:40]}
+        except Exception as e: return {'error': str(e)}
+    def set_layout(self, t):
+        S = C.load_settings(); S['layout'] = str(t)[:20]; C.save_settings(S); return True
+    def set_theme(self, t):
+        S = C.load_settings(); S['theme'] = str(t)[:20]; C.save_settings(S); return True
+    def set_have_client(self, on):
+        S = C.load_settings(); S['have_client'] = bool(on); C.save_settings(S); return True
+    def set_deep_times(self, on):
+        S = C.load_settings(); S['deep_times'] = bool(on); C.save_settings(S); return True
+    def set_write_ahead(self, on):
+        S = C.load_settings(); S['write_ahead'] = bool(on); C.save_settings(S); return True
+    def get_js_helper(self):
+        try: return X.get_js_helper()
+        except Exception as e: return {'error': str(e)}
     def install_claude(self):
         try: return X.install_claude()
         except Exception as e: return {'error': str(e)}
@@ -74,7 +133,7 @@ class Api:
         except Exception as e: return {'error': str(e)}
     def connect_gmail(self):
         try:
-            X._GM['interactive'] = True; X._GM.pop('cr', None); X.gmail(); return {'ok': True}
+            X._GM['interactive'] = True; X._GM.pop('cr', None); X._GM.pop('okc', None); X.gmail(); return {'ok': True}
         except Exception as e: return {'error': str(e)}
         finally: X._GM['interactive'] = False
     def find(self, mode, niches, custom, settings, growing=False):
@@ -225,17 +284,24 @@ class Api:
     def testimonial_due(self): return BO.testimonial_due()
     def testimonial_asked(self, cid): self._save(cid, testimonial_asked=C._now().isoformat()[:10]); return True
     def client_care(self): return BO.client_care()
+    def editor_leads(self): return BO.editor_leads()
+    def editor_contacted(self, name, on=True): return BO.editor_contacted(name, on)
+    def care_done(self, cid, kind):
+        l = self._lead(cid) or {}; self._save(cid, care_done=dict(l.get('care_done') or {}, **{kind: C._now().isoformat()[:10]})); return True
     def weekly(self): return BO.weekly()
     def stop(self):
         if self.run: self.run.stop = True
         return True
-    HEAVY = ('transcript', 'video_snips', 'about', 'video_titles', 'transcript_vid', '_sheet', 'fields', 'proof', 'email_hidden_check')
+    HEAVY = ('transcript', 'video_snips', 'about', 'video_titles', 'transcript_vid', '_sheet', 'fields', 'proof', 'email_hidden_check', 'research')   # research loads when you open the lead
     def leads(self):
         """the list only needs the summary: the big text (transcript, about, video text) stays behind until you open a lead"""
-        return [{k: v for k, v in l.items() if k not in Api.HEAVY} for l in C.leads_ro()]
+        return [Api._slim(l) for l in C.leads_ro()]
     _SLIM = [None, None]
     @staticmethod
-    def _slim(l): return {k: x for k, x in l.items() if k not in Api.HEAVY}
+    def _slim(l):
+        d = {k: x for k, x in l.items() if k not in Api.HEAVY}
+        if (l.get('research') or {}).get('brief'): d['researched'] = True
+        return d
     def leads_v(self, v=None):
         """the list only when it changed since version v; after a click on one lead, only that lead (30,000 leads is ~40MB: never resend it for one change)"""
         L = C.leads_ro(); cur = str(C._RO_N[0])
@@ -566,12 +632,77 @@ class Api:
         return True
     def engines(self):
         return {'claude': bool(X.claude_cli()), 'model': X.CLAUDE_MODEL, 'capacity': C.load_settings().get('capacity', 'OPEN')}
+    def _research(self, cid, force=False):
+        """runs (or reuses) the deep research for a lead and saves it on the lead; progress goes to the open lead panel"""
+        l = self._lead(cid)
+        if not l: raise RuntimeError('lead not found')
+        R = RS.research(l, force, log=lambda m: push('research_step', {'cid': cid, 'msg': m}))
+        if R is not (l.get('research') or None): self._save(cid, research=R); push('research_done', {'cid': cid, 'research': R})
+        return R
+    def research(self, cid, force=False):
+        try: return {'ok': True, 'research': self._research(cid, bool(force))}
+        except Exception as e: log.error(traceback.format_exc()); return {'error': str(e)}
+    _PW = {}; _PWL = threading.Lock()
+    def prewrite(self, cids, style='best'):
+        """Write ahead: while you read one lead, Claude writes the emails for it and the next one in the background, so they're
+        already there when you open them (Write with AI takes 20-60 s). One email at a time, only leads with an email and nothing written yet."""
+        S = C.load_settings()
+        if S.get('write_ahead') is False: return {'skip': 'off'}
+        if style == 'flick': return {'skip': 'flick style fills fields, nothing to write ahead'}
+        cids = [cids] if isinstance(cids, str) else list(cids or [])[:3]
+        def need(cid):
+            l = self._lead(cid)
+            return l if l and l.get('email') and not (l.get('draft') or {}).get('body') and l.get('status', 'new') == 'new' else None
+        def ready(): return bool(X.api_key()) or not (X.signin_needed() or time.time() < X._CL_OFF[0] or not X.claude_cli())
+        if not ready(): return {'skip': 'claude unavailable'}
+        with self._PWL:
+            if any(t.is_alive() for t in self._PW.values()):
+                self._PWQ = [c for c in cids if c not in self._PW]; return {'queued': True}   # newest wish replaces the old queue
+            self._PWQ = list(cids)
+            def go():
+                while True:
+                    with self._PWL:
+                        if not self._PWQ: self._PW.clear(); return
+                        cid = self._PWQ.pop(0); self._PW.clear(); self._PW[cid] = _th
+                    try:
+                        l = need(cid)
+                        if not l or not ready(): continue
+                        if style == 'deep': self._research(cid); l = self._lead(cid) or l
+                        d = X.write_email(l, S.get('capacity', 'OPEN'), '', 'claude', style or 'best')
+                        if d.get('engine') not in ('claude', 'api'): continue
+                        now = self._lead(cid) or {}
+                        if (now.get('draft') or {}).get('body'): continue   # you wrote or typed one meanwhile: yours wins
+                        kw = {'draft': {'subject': d['subject'], 'body': d['body'], 'subjects': d.get('subjects') or [], 'sources': d.get('sources') or [], 'engine': d.get('engine'), 'ahead': True},
+                              'transcript': now.get('transcript') or l.get('transcript'), 'transcript_vid': now.get('transcript_vid') or l.get('transcript_vid')}
+                        if d.get('first_name') and not now.get('first_name'): kw['first_name'] = d['first_name']; kw['name_guess'] = {'name': d['first_name'], 'conf': 3, 'src': 'Claude: ' + d.get('name_evidence', '')}
+                        self._save(cid, **kw)
+                        push('prewritten', {'cid': cid, 'd': {k: d.get(k) for k in ('subject', 'body', 'subjects', 'engine', 'issues', 'transcript', 'first_name', 'name_evidence', 'style')}})
+                    except Exception: log.warning('write ahead: %s', traceback.format_exc()[-300:])
+            _th = threading.Thread(target=go, daemon=True); self._PW[cids[0] if cids else ''] = _th; _th.start()
+        return {'ok': True}
     def write(self, cid, extra, engine, style='ask'):
+        t = self._PW.get(cid)
+        if t and t.is_alive() and not (extra or '').strip() and engine in ('auto', 'claude', None, ''):   # already being written ahead: wait for that one instead of starting over
+            t.join(150); l = self._lead(cid) or {}; dr = l.get('draft') or {}
+            if dr.get('ahead') and dr.get('body'):
+                return {'subject': dr['subject'], 'body': dr['body'], 'subjects': dr.get('subjects') or [], 'sources': dr.get('sources') or [], 'engine': dr.get('engine') or 'claude', 'transcript': bool(l.get('transcript')),
+                        'issues': X.check(dr['subject'], dr['body'], l, style or 'best'), 'warning': '', 'style': style, 'first_name': l.get('first_name') or ''}
         l = self._lead(cid)
         if not l: return {'error': 'lead not found'}
         try:
+            rerr = ''
+            if style == 'deep' and engine != 'template':
+                try: self._research(cid); l = self._lead(cid) or l
+                except Exception as e: style = 'best'; rerr = 'Research failed (' + str(e)[:120] + '), so this is a best-of-both email'; log.warning('research failed: %s', e)
             d = X.write_email(l, C.load_settings().get('capacity', 'OPEN'), extra or '', engine or 'auto', style or 'ask')
-            kw = {'draft': {'subject': d['subject'], 'body': d['body']}, 'transcript': l.get('transcript'), 'transcript_vid': l.get('transcript_vid')}
+            if d.get('engine') == 'template' and not d.get('from_research') and engine != 'template' and C.load_settings().get('fallback_research', True) is not False:
+                try:
+                    self._research(cid); l = self._lead(cid) or l
+                    d2 = X.write_email(l, C.load_settings().get('capacity', 'OPEN'), extra or '', 'template', 'deep')
+                    if d2.get('from_research'): d2['warning'] = d.get('warning', ''); d = d2
+                except Exception as e: log.warning('fallback research failed: %s', e); d['warning'] = (d.get('warning', '') + '; research without AI also failed: ' + str(e)[:120]).strip('; ')
+            if rerr: d['warning'] = (rerr + '; ' + d.get('warning', '')).strip('; ')
+            kw = {'draft': {'subject': d['subject'], 'body': d['body'], 'sources': d.get('sources') or [], 'engine': d.get('engine')}, 'transcript': l.get('transcript'), 'transcript_vid': l.get('transcript_vid')}
             if d.get('first_name') and not l.get('first_name'): kw['first_name'] = d['first_name']; kw['name_guess'] = {'name': d['first_name'], 'conf': 3, 'src': 'Claude: ' + d.get('name_evidence', '')}
             self._save(cid, **kw); return d
         except Exception as e: log.error(traceback.format_exc()); return {'error': str(e)}
@@ -677,7 +808,11 @@ class Api:
                         out['linked'] += 1
                         if st != l['status']: self._sheet_bg(l, status=st)
                 except Exception as e: out['errors'].append(f"{l['title']}: {e}")
-        for l in [copy.deepcopy(x) for x in C.leads_ro() if (x.get('outreach') or {}).get('thread_id') or x.get('status') in ('contacted', 'followup')]:   # copies: changed below
+        todo = [copy.deepcopy(x) for x in C.leads_ro() if (x.get('outreach') or {}).get('thread_id') or x.get('status') in ('contacted', 'followup')]   # copies: changed below
+        try: X.prefetch_threads([(l.get('outreach') or {}).get('thread_id') for l in todo if (not only or l['channel_id'] == only)
+                                 and l.get('status') in ('drafted', 'contacted', 'followup', 'replied', 'pitched')])
+        except Exception as e: log.info(f'thread prefetch skipped: {e}')
+        for l in todo:
             if only and l['channel_id'] != only: continue
             o = l.get('outreach') or {}
             if l.get('status') in ('contacted', 'followup') and not o.get('thread_id'):
@@ -700,8 +835,14 @@ class Api:
                 if ti['bounced'] and not ti['theirs']:   # address doesn't exist: stop, don't count as a reply
                     self._save(l['channel_id'], status='bounced'); out['bounced'] = out.get('bounced', 0) + 1; continue
                 if ti['theirs']:
-                    self._save(l['channel_id'], status='replied'); out['replied'] += 1
-                    threading.Thread(target=BO.notify, args=(f"{l.get('title')} replied!", 'Open SwipeReach > Follow-ups to answer them fast.'), daemon=True).start()
+                    rk, rs = '', ''
+                    try: rs = BO.their_last_reply(l); rk = BO.kind_of(rs) if rs else ''
+                    except Exception as e: log.warning('reply read: %s', e)
+                    self._save(l['channel_id'], status='replied', reply_kind=rk, reply_snip=(rs or '')[:240]); out['replied'] += 1
+                    msg = {'sure': (f"{l.get('title')} said sure!", 'Make their 15-20 second edit now: a fast answer wins. SwipeReach > Follow-ups has your reply ready.'),
+                           'price': (f"{l.get('title')} asked about price", 'Offer the free 15-20 second edit first. SwipeReach > Follow-ups has a reply ready.'),
+                           'no': (f"{l.get('title')} replied (not now)", 'Thank them in one line. SwipeReach > Follow-ups.')}.get(rk, (f"{l.get('title')} replied!", 'Open SwipeReach > Follow-ups to answer them fast.'))
+                    threading.Thread(target=BO.notify, args=msg, daemon=True).start()
                     continue
                 if not ti['mine']:   # still sitting in Drafts
                     if l['status'] != 'drafted':   # you clicked "I sent it" but Gmail never sent it: put it back so follow-ups don't count from a send that didn't happen
@@ -737,7 +878,11 @@ class Api:
         try:   # what happened, per lead, in SwipeReach\\logs\\gmail.log (so problems can be fixed)
             if quiet: raise StopIteration
             d = os.path.join(HERE, 'logs'); os.makedirs(d, exist_ok=True)
-            with open(os.path.join(d, 'gmail.log'), 'a', encoding='utf-8') as f:
+            gp = os.path.join(d, 'gmail.log')
+            if os.path.exists(gp) and os.path.getsize(gp) > 600_000:   # keep the newest ~300 KB
+                with open(gp, 'rb') as f: f.seek(-300_000, 2); tail = f.read()
+                with open(gp, 'wb') as f: f.write(tail[tail.find(b'\n') + 1:])
+            with open(gp, 'a', encoding='utf-8') as f:
                 f.write(time.strftime('%Y-%m-%d %H:%M:%S ') + json.dumps({k: v for k, v in out.items()}, ensure_ascii=False, default=str) + '\n')
         except Exception: pass
         try:   # sheet: every check when you press it, at most every 10 min in the background
