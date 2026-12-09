@@ -300,6 +300,34 @@ html[data-theme=rose]{--bg:#1a1216;--bg2:#1f161b;--panel:#261b21;--panel2:#31232
  --t:#fbeef3;--t2:#d9bfca;--t3:#a68b97;--acc:#f4a6c0;--acc2:#f8bfd3;--accbg:rgba(244,166,192,.13);--onacc:#3a1626;
  --ok:#8fe0a8;--okbg:rgba(143,224,168,.12);--warn:#ffd08a;--warnbg:rgba(255,208,138,.11);--bad:#ff9aa8;--badbg:rgba(255,154,168,.12);--r:14px;--r2:10px}
 html[data-theme=rose] body{background:radial-gradient(900px 520px at 100% 0,rgba(244,166,192,.10),transparent 60%),#1a1216}
+html[data-theme=aurora]{--bg:#070b14;--bg2:#0a1020;--panel:#0e1526;--panel2:#152036;--line:#1a2640;--line2:#24334f;--track:#22304a;
+ --t:#eaf6f4;--t2:#a9bfc6;--t3:#7790a0;--acc:#3ee6b0;--acc2:#7cf0cb;--accbg:rgba(62,230,176,.12);--onacc:#04241a;
+ --ok:#5be3a0;--okbg:rgba(91,227,160,.12);--warn:#ffd27a;--warnbg:rgba(255,210,122,.11);--bad:#ff8fa3;--badbg:rgba(255,143,163,.12);--r:14px;--r2:10px;
+ --sh:0 1px 0 rgba(160,255,230,.04) inset,0 10px 34px rgba(0,0,0,.45)}
+html[data-theme=aurora] body{background:radial-gradient(1200px 460px at 70% -10%,rgba(62,230,176,.22),transparent 62%),radial-gradient(900px 420px at 105% 15%,rgba(140,110,255,.22),transparent 60%),radial-gradient(800px 340px at 30% -12%,rgba(40,180,255,.14),transparent 60%),#070b14}
+html[data-theme=aurora] aside{background:linear-gradient(180deg,rgba(14,24,40,.92),rgba(9,14,26,.92))}
+html[data-theme=aurora] .btn.pri{background:linear-gradient(135deg,#3ee6b0,#36c6e8);box-shadow:0 4px 18px rgba(62,230,176,.25)}
+html[data-theme=aurora] .btn.pri:hover{background:linear-gradient(135deg,#5aeec0,#55d3ef)}
+html[data-theme=aurora] .toolbar{background:rgba(7,11,20,.28);backdrop-filter:blur(10px)}
+html[data-theme=aurora] .runbar{background:linear-gradient(180deg,transparent,rgba(7,11,20,.9) 40%)}
+html[data-theme=aurora] .logo{background:linear-gradient(135deg,#3ee6b0,#8c6eff)}
+.sgrp{margin-top:18px}.sgrp>.card{margin-top:12px}
+.sgh{font-size:12px;text-transform:uppercase;letter-spacing:.07em;color:var(--t3);font-weight:650;margin:4px 2px -2px}
+details.sgrp{border:1px solid var(--line);border-radius:var(--r);background:var(--bg2);padding:0 16px}
+details.sgrp[open]{padding-bottom:16px}
+details.sgrp>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:12px;padding:15px 0;user-select:none}
+details.sgrp>summary::-webkit-details-marker{display:none}
+details.sgrp>summary:before{content:"";width:7px;height:7px;border-right:2px solid var(--t3);border-bottom:2px solid var(--t3);transform:rotate(-45deg);transition:transform .15s;margin:0 4px 0 2px}
+details.sgrp[open]>summary:before{transform:rotate(45deg)}
+.sgn{font-weight:600}.sgd{color:var(--t3);font-size:13px}.sgc{margin-left:auto;font-size:12px;color:var(--warn);font-weight:600}
+details.dabout{margin-top:22px;border-top:1px solid var(--line);padding-top:4px}
+details.dabout>summary{list-style:none;cursor:pointer;padding:12px 0;font-size:11.5px;text-transform:uppercase;letter-spacing:.07em;color:var(--t3);font-weight:650;display:flex;align-items:center;gap:8px}
+details.dabout>summary::-webkit-details-marker{display:none}
+details.dabout>summary:before{content:"";width:6px;height:6px;border-right:2px solid var(--t3);border-bottom:2px solid var(--t3);transform:rotate(-45deg);transition:transform .15s}
+details.dabout[open]>summary:before{transform:rotate(45deg)}
+details.dabout>summary span{text-transform:none;letter-spacing:0;font-weight:400;font-size:12.5px}
+.lmore{display:none;gap:10px;align-items:center;flex-wrap:wrap;margin:-4px 0 14px}.lmore.on{display:flex}
+#lFilt.on{background:var(--panel2);color:var(--t)}.fdot{min-width:16px;height:16px;border-radius:8px;background:var(--acc);color:var(--onacc);font-size:10.5px;font-weight:700;display:none;place-items:center;padding:0 4px}.fdot.on{display:inline-grid}
 /* theme picker */
 .thg{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:10px;margin-top:10px}
 .th{border:1px solid var(--line);border-radius:12px;padding:0;overflow:hidden;cursor:pointer;background:var(--panel);text-align:left}
@@ -340,13 +368,12 @@ html[data-theme=rose] body{background:radial-gradient(900px 520px at 100% 0,rgba
    <div class="wc on" data-m="business"><div class="ic"><svg width="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><path d="M3 21h18M5 21V8l7-5 7 5v13"/><path d="M9 21v-6h6v6"/></svg></div><div><b>Business owners</b><p>Coaches, teachers and pros who sell lessons, courses or services. They earn from their videos, so they can pay.</p></div></div>
    <div class="wc" data-m="creators"><div class="ic"><svg width="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><rect x="2" y="5" width="15" height="14" rx="2"/><path d="m17 10 5-3v10l-5-3"/></svg></div><div><b>Creators</b><p>Documentary, essays, gaming, commentary, vlogs and podcasts with real long-form uploads.</p></div></div>
   </div>
-  <div class="toggle" id="grow"><span class="sw"></span><div><b style="font-weight:600">Only channels the algorithm is pushing right now</b><div class="small t2">Keeps channels whose newest videos are beating their usual views (1.6x+). Fewer leads, hotter timing.</div></div></div>
  </div>
  <div class="card">
   <div class="step"><span class="n">2</span><b>Pick niches</b><span class="r small t2" id="selInfo">None picked</span></div>
   <div class="nsearch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input class="in" id="nq" placeholder="Search niches, e.g. golf, piano, history"></div>
   <div id="groups"></div>
-  <details class="adv" style="margin-top:6px"><summary><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg>Your own searches and filters</summary>
+  <details class="adv" style="margin-top:6px"><summary><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg>More options: your own searches and filters</summary>
    <div style="margin-top:14px" class="field"><span>Your own YouTube searches (one per line, run first)</span><textarea class="in" id="custom" rows="3" placeholder="pickleball drills for seniors&#10;bonsai care tips"></textarea></div>
    <div class="grid3" style="margin-top:12px">
     <label class="field bz"><span>Min subscribers</span><input class="in" id="min_subs" type="number"></label>
@@ -357,15 +384,16 @@ html[data-theme=rose] body{background:radial-gradient(900px 520px at 100% 0,rgba
     <label class="field"><span>Google Sheet</span><select class="in" id="sheet_push"><option value="1">Add new leads to my sheet</option><option value="0">Don't add</option></select></label><label class="field"><span>Quality</span><select class="in" id="min_tier"><option value="MEDIUM">Good and great leads</option><option value="HIGH">Only great leads</option></select></label>
    </div>
    <label class="toggle cr" id="crMoney" style="margin-top:12px"><span class="sw"></span><div><b style="font-weight:600">Creators must have sponsors or paid products</b><div class="small t2">Sponsors, Patreon, memberships, merch, courses, or already paying an editor, so they can keep you hired. Business owners skip this, small channels are fine there.</div></div></label>
+  <div class="toggle" id="grow" style="margin-top:12px"><span class="sw"></span><div><b style="font-weight:600">Only channels the algorithm is pushing right now</b><div class="small t2">Keeps channels whose newest videos are beating their usual views (1.6x+). Fewer leads, hotter timing.</div></div></div>
   </details>
+ </div>
+ <div style="margin:14px 0 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn" id="lookBtn" title="Peers of your best leads and the people who replied: their featured channels and the creators commenting on their videos. Very cheap on quota.">Find lookalikes of my best leads</button><span class="small t2">Creators who hang out with your best leads (same size, same niche). About 1 quota unit per lookup.</span></div>
  </div>
  <div class="runbar">
   <div class="budget"><div style="flex:1"><div style="font-weight:600"><span id="bN">12</span> searches</div><div class="small muted" id="bInfo">≈1,200 of your 10,000 daily YouTube quota · about 2 min</div><div class="small t2" id="brainInfo" style="margin-top:2px"></div></div>
    <input type="range" id="budget" min="2" max="12" value="12"></div>
   <label class="toggle" id="keep" style="margin:0;padding:10px 14px;flex:none" title="After your searches, keep going with next pages and new searches made from your best new leads, until you press Stop or the quota is nearly used"><span class="sw"></span><div><b style="font-weight:600">Keep going</b><div class="small t2">until I stop</div></div></label>
   <button class="btn pri lg" id="go"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Find leads</button>
- </div>
- <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn" id="lookBtn" title="Peers of your best leads and the people who replied: their featured channels and the creators commenting on their videos. Very cheap on quota.">Find lookalikes of my best leads</button><span class="small t2">Creators who hang out with your best leads (same size, same niche). About 1 quota unit per lookup.</span></div>
  </div>
  <div class="prog card" id="prog">
   <div style="display:flex;align-items:center;gap:12px"><div class="spin" id="pspin"></div><div style="flex:1"><b id="pTitle">Starting…</b><div class="small t2" id="pSub">Loading the YouTube engine</div></div><button class="btn" id="stop">Stop</button></div>
@@ -382,10 +410,11 @@ html[data-theme=rose] body{background:radial-gradient(900px 520px at 100% 0,rgba
  <div class="toolbar">
   <div class="nsearch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input class="in" id="lq" placeholder="Search name or niche"></div>
   <div class="seg" id="lst" style="flex:none"><button data-v="today" title="Who to email today: the best leads with a working email, people who need an editor right now first">Today</button><button data-v="new" class="on" title="Not emailed yet">To email</button><button data-v="contacted" title="Emailed, waiting for a reply (follow-ups run by themselves)">Emailed</button><button data-v="replied" title="They wrote back">Replied</button><button data-v="won" title="Pitched, meetings and clients">Deals</button><button data-v="closed" title="No answer after 3 follow-ups, said no, or bounced">Ended</button><button data-v="skip">Skipped</button><button data-v="all">All</button></div>
-  <select class="in" id="lsig" style="width:auto" title="Leads who need an editor right now"><option value="">Everyone</option><option value="editor_left">Editor just left</option><option value="slowing">Uploads slowing down</option><option value="pays_editor">Already pays an editor</option><option value="growing">Growing fast</option></select><select class="in" id="lsort" style="width:auto"><option value="score">Best score</option><option value="added">Newest</option><option value="growth">Fastest growing</option><option value="subs">Most subs</option></select>
+  <button class="btn ghost" id="lFilt" title="Sort, filters and finding missing emails"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M7 12h10M10 18h4"/></svg>Filters<span class="fdot" id="lFiltN"></span></button><button class="btn" id="lmail" title="Only leads with an email"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>Has email</button>
 <div id="pickBar" style="display:none;align-items:center;gap:8px"><span class="small" id="pickN"></span><button class="btn sm" id="pickAll">Select all shown</button><button class="btn sm danger" id="pickDel">Delete</button><button class="btn sm ghost" id="pickClr">Clear</button></div>
-  <button class="btn ghost" id="lsheet" style="display:none" title="Your Google Sheet syncs by itself a few seconds after any change">Sync sheet</button><button class="btn ghost" id="lfindem" title="Look for missing emails on their link-in-bio pages and websites (no YouTube quota)">Find more emails</button><button class="btn" id="lmail" title="Only leads with an email"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>Has email</button>
+  <button class="btn ghost" id="lsheet" style="display:none" title="Your Google Sheet syncs by itself a few seconds after any change">Sync sheet</button>
  </div>
+ <div class="lmore" id="lMore"><select class="in" id="lsig" style="width:auto" title="Leads who need an editor right now"><option value="">Everyone</option><option value="editor_left">Editor just left</option><option value="slowing">Uploads slowing down</option><option value="pays_editor">Already pays an editor</option><option value="growing">Growing fast</option></select><select class="in" id="lsort" style="width:auto"><option value="score">Best score</option><option value="added">Newest</option><option value="growth">Fastest growing</option><option value="subs">Most subs</option></select><button class="btn ghost" id="lfindem" title="Look for missing emails on their link-in-bio pages and websites (no YouTube quota)">Find more emails</button></div>
  <div id="todayBar"></div>
  <div class="rows" id="rows"></div>
 </section>
@@ -393,7 +422,9 @@ html[data-theme=rose] body{background:radial-gradient(900px 520px at 100% 0,rgba
 <!-- FOLLOW-UPS -->
 <section class="page" id="p-fu">
  <div class="head"><div class="grow"><h1>Follow-ups</h1><div class="sub"><b>Red = do it now.</b> The app writes every follow-up into your Gmail Drafts when it's due and notices when you've sent it. Your only job: open Drafts and press Send.</div></div><button class="btn" id="sync" title="The app already checks Gmail every minute; this just does it right now">Refresh</button><button class="btn pri" id="openDrafts" style="margin-left:8px">Open Gmail Drafts</button></div>
- <div class="toggle" id="fuTest" style="margin:-4px 0 14px"><span class="sw"></span><div><b style="font-weight:600">Test mode: 1 day = 1 minute</b><div class="small t2">For trying it on your own email: follow-ups come due after 1, 2 and 2 <b>minutes</b> instead of days. Turn it off before real outreach.</div></div></div>
+ <details class="adv fuadv" style="margin:-6px 0 14px"><summary><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg>More options</summary>
+ <div class="toggle" id="fuTest" style="margin:10px 0 0"><span class="sw"></span><div><b style="font-weight:600">Test mode: 1 day = 1 minute</b><div class="small t2">For trying it on your own email: follow-ups come due after 1, 2 and 2 <b>minutes</b> instead of days. Turn it off before real outreach.</div></div></div>
+ </details>
  <div id="fuTodo"></div>
  <div id="fuout"></div>
  <div id="fuBoost" style="margin-top:18px"></div>
@@ -409,10 +440,12 @@ html[data-theme=rose] body{background:radial-gradient(900px 520px at 100% 0,rgba
  <div class="funnel" id="funnel"></div>
  <div class="sec-t">By source</div>
  <div class="rows" id="ptable"></div>
- <div class="sec-t" style="margin-top:18px">Which email style gets replies</div><div class="small t2" style="margin:-4px 0 8px">Give a style about 200 sends before judging it.</div>
- <div class="rows" id="stable"></div>
  <div id="pBoost"></div>
+ <details class="adv" style="margin-top:18px"><summary><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg>More stats: which email style gets replies</summary>
+ <div style="display:none"></div><div class="small t2" style="margin:10px 0 8px">Give a style about 200 sends before judging it.</div>
+ <div class="rows" id="stable"></div>
  <div class="small muted" style="margin-top:10px">Stages: <b>Outreached</b> = first message sent · <b>Engaged</b> = they replied · <b>Pitched</b> = you gave a price · <b>Closed</b> = became a client. A lead counts for the furthest stage it ever reached, even if it later went quiet or said no.</div>
+ </details>
 </section>
 
 <!-- JOBS -->
@@ -440,9 +473,6 @@ html[data-theme=rose] body{background:radial-gradient(900px 520px at 100% 0,rgba
  <div class="dh"><div class="av" id="dAv"></div><div style="flex:1;min-width:0"><h2 id="dName"></h2><div class="small t2" id="dMeta"></div></div><select class="in" id="dStatus" style="width:auto" title="Status, synced to your Google Sheet"><option value="new">New</option><option value="drafted">Drafted</option><option value="contacted">Outreach sent</option><option value="followup">Following up</option><option value="replied">Replied</option><option value="pitched">Pitched (sent price)</option><option value="meeting">Accepted meeting</option><option value="client">Client 🎉</option><option value="no_answer">No answer</option><option value="denied">Denied</option><option value="skip">Skipped</option></select><button class="btn ghost" id="dClose" title="Close (Esc)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
  <div class="db">
   <div id="dNext"></div><div class="stats" id="dStats"></div><div id="dSrcWrap" style="display:none;gap:8px;align-items:center;margin:-6px 0 6px" class="small t2">Where you found them <select class="in" id="dSrc" style="width:auto;padding:5px 10px"></select></div>
-  <div class="sec-t">Why it's a fit</div><div class="why" id="dWhy"></div>
-  <div class="sec-t">Research<span style="flex:1;height:1px;background:var(--line)"></span><button class="btn sm ghost" id="dResBtn" style="text-transform:none;letter-spacing:0">Research</button></div><div id="dRes" class="res"></div>
-  <div class="sec-t">Latest video</div><div id="dVid"></div>
   <div class="sec-t">Contact</div>
   <div class="grid2"><label class="field"><span>Email</span><input class="in" id="dEmail" placeholder="name@example.com"></label><div class="field"><span>Their first name</span><div style="display:flex;gap:6px"><input class="in" id="dFirst" placeholder="Blank = “Hey,”"><button class="btn" id="dFindName" title="Claude reads their about, videos and email to find the owner's first name">Find</button></div></div></div><div class="small" id="dEmailChk" style="margin-top:6px"></div><div class="small muted" id="dNameSrc" style="margin-top:6px"></div><div class="small t2" id="dContacts" style="margin-top:6px"></div>
   <div id="dHint"></div>
@@ -467,6 +497,11 @@ html[data-theme=rose] body{background:radial-gradient(900px 520px at 100% 0,rgba
   <div class="srcs" id="dFrames" style="display:none;grid-template-columns:repeat(4,1fr);margin-bottom:8px"></div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn" id="dSelfie">Edit selfie</button><label class="pill" style="cursor:pointer"><input type="checkbox" id="dAttach" checked> Put it in the email</label><span class="small t2" id="dSelfieInfo"></span></div>
   <img class="selfie" id="dImg">
+  <details class="dabout" id="dAbout"><summary>About this channel <span>why it fits, research, latest video</span></summary>
+  <div class="sec-t">Why it's a fit</div><div class="why" id="dWhy"></div>
+  <div class="sec-t">Research<span style="flex:1;height:1px;background:var(--line)"></span><button class="btn sm ghost" id="dResBtn" style="text-transform:none;letter-spacing:0">Research</button></div><div id="dRes" class="res"></div>
+  <div class="sec-t">Latest video</div><div id="dVid"></div>
+  </details>
  </div>
  <div class="dfoot" style="flex-wrap:wrap;row-gap:8px"><button class="btn pri" id="dDraft"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>Open in Gmail</button><button class="btn" id="dSched" title="Makes the Gmail draft now and sends it at about 9am in their time zone (keep the app open)">Send at 9am</button><button class="btn" id="dCopy">Copy</button><span style="flex:1"></span><button class="btn" id="dReply" style="display:none" title="Reads their reply and writes your answer into Gmail Drafts">Draft my reply</button><button class="btn" id="dKit" style="display:none" title="Downloads the best ~90 seconds of their latest video for your sample edit">Sample kit</button>
   <button class="btn ghost" id="dSimilar" title="Find channels like this one">Find similar</button><button class="btn ghost" id="dSkip">Skip</button><button class="btn ghost danger" id="dNever" title="Delete this lead (it won't be suggested again)" aria-label="Delete lead" style="padding-left:10px;padding-right:10px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="width:16px;height:16px"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/></svg></button></div>
@@ -519,7 +554,7 @@ function modeUI(){syncMode();$$('.wc').forEach(x=>x.classList.toggle('on',modes.
 $$('.wc').forEach(c=>c.onclick=()=>{const m=c.dataset.m;if(modes.has(m)){if(modes.size==1)return toast('Keep at least one picked');modes.delete(m)}else modes.add(m);modeUI();renderGroups();savePrefs()});
 $('#keep').onclick=()=>{$('#keep').classList.toggle('on');savePrefs()};
 $('#crMoney').onclick=()=>{$('#crMoney').classList.toggle('on');savePrefs()};
-$('#grow').onclick=()=>{growing=!growing;$('#grow').classList.toggle('on',growing)};
+$('#grow').onclick=()=>{growing=!growing;$('#grow').classList.toggle('on',growing)};if(growing&&$('#grow').closest('details'))$('#grow').closest('details').open=true;
 $('#nq').oninput=renderGroups;$('#custom').addEventListener('input',()=>selInfo());
 function renderGroups(){syncMode();const q=$('#nq').value.trim().toLowerCase(),G={},OWN={};for(const m of modes)for(const g in ST.groups[m]){const k=modes.size>1?(m=='business'?'Business · ':'Creators · ')+g:g;G[k]=ST.groups[m][g];OWN[k]=m}let h='';
  for(const g in G){const ns=Object.keys(G[g]).filter(n=>!q||n.includes(q)||g.toLowerCase().includes(q));if(!ns.length)continue;
@@ -916,7 +951,7 @@ document.addEventListener('click',async e=>{const b=e.target.closest('[data-dmse
  if(b.dataset.dmopen)api().open(b.dataset.dmopen);
  if(b.dataset.dmsent){await api().dm_sent(b.dataset.dmsent);toast('Logged, next one is timed from now','okk');renderFu();refresh()}
  if(b.dataset.dmclose){await api().set_status(b.dataset.dmclose,'no_answer');renderFu();refresh()}});
-async function renderFu(){const L=await getLeads(),DM=await api().dm_followups();$('#fuTest').classList.toggle('on',!!ST.settings.fu_test);
+async function renderFu(){const L=await getLeads(),DM=await api().dm_followups();$('#fuTest').classList.toggle('on',!!ST.settings.fu_test);if(ST.settings.fu_test&&$('.fuadv'))$('.fuadv').open=true;
  const T=!!ST.settings.fu_test,U=T?6e4:864e5,st=[1,2,2],now=Date.now();
  const d=t=>{const x=new Date(t);return T?x.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):x.toLocaleDateString([],{day:'numeric',month:'short'})+(Math.abs(x-now)<2*864e5?' '+x.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):'')};
  const rows=[];
@@ -982,7 +1017,7 @@ $('#tri').onclick=async()=>{if(!$('#job').value.trim())return toast('Paste a job
 /* THEMES */
 const THEMES=[['cupertino','Cupertino','#000','#1c1c1e','#2c2c2e','#0a84ff'],['classic','Classic','#0b0c0f','#101217','#14161c','#7c6cff'],['classicpro','Classic Pro','#0b0c0f','#101217','#191c23','#7c6cff'],['midnight','Midnight','#08090a','#0c0d0f','#16171a','#5e6ad2'],['mono','Mono','#000','#0a0a0a','#141414','#ededed'],
  ['glass','Glass','#0f1117','#1c2030','#2a2f40','#0a84ff'],['light','Light','#f5f5f7','#fbfbfd','#fff','#0071e3'],['material','Material','#141218','#1d1b20','#2b2930','#d0bcff'],
- ['blossom','Blossom','#fdf6f8','#fbf0f4','#fff','#c93d72'],['rose','Rosé','#1a1216','#1f161b','#31232b','#f4a6c0'],['paper','Paper','#fef7ff','#f7f2fa','#fff','#6750a4'],['nord','Nord','#2e3440','#2b303b','#3b4252','#88c0d0'],['mocha','Mocha','#1e1e2e','#181825','#313244','#cba6f7']];
+ ['aurora','Aurora','#070b14','#0a1020','#152036','#3ee6b0'],['blossom','Blossom','#fdf6f8','#fbf0f4','#fff','#c93d72'],['rose','Rosé','#1a1216','#1f161b','#31232b','#f4a6c0'],['paper','Paper','#fef7ff','#f7f2fa','#fff','#6750a4'],['nord','Nord','#2e3440','#2b303b','#3b4252','#88c0d0'],['mocha','Mocha','#1e1e2e','#181825','#313244','#cba6f7']];
 function applyTheme(t){t=THEMES.some(x=>x[0]==t)?t:'classic';if(t=='classic')document.documentElement.removeAttribute('data-theme');else document.documentElement.setAttribute('data-theme',t);try{localStorage.srTheme=t}catch(e){}return t}
 try{applyTheme(localStorage.srTheme)}catch(e){}
 function themeCard(cur){return `<div class="card"><b style="font-weight:600">Look</b><div class="small t2">Pick a theme. It changes right away.</div><div class="thg">${THEMES.map(([k,n,bg,sd,pn,ac])=>`<button class="th${k==cur?' on':''}" data-th="${k}"><div class="pv" style="background:${bg}"><i style="background:${sd}"></i><div class="m"><s style="background:${pn}"></s><s style="background:${pn};width:70%"></s><s class="a" style="background:${ac}"></s></div></div><span>${n}</span></button>`).join('')}</div></div>`}
@@ -998,6 +1033,32 @@ function applyLayout(t){t=LAYOUTS.some(x=>x[0]==t)?t:'sidebar';const H=document.
 try{applyLayout(localStorage.srLayout)}catch(e){}
 function layoutCard(cur){return `<div class="card"><b style="font-weight:600">Layout</b><div class="small t2">How the app is arranged. Works with any theme.</div><div class="lyg">${LAYOUTS.map(([k,n,d,pv])=>`<button class="ly${k==cur?' on':''}" data-ly="${k}"><div class="pv">${pv}</div><b>${n}</b><small>${d}</small></button>`).join('')}</div></div>`}
 function bindLayouts(){$$('[data-ly]').forEach(b=>b.onclick=()=>{const t=applyLayout(b.dataset.ly);$$('[data-ly]').forEach(x=>x.classList.toggle('on',x.dataset.ly==t));if(api().set_layout)api().set_layout(t)})}
+
+/* Setup groups: the 4 things you need are always shown; everything else folds into 3 groups (open/closed remembered) */
+const SGROUPS=[['start','Get started',null,['Claude for writing emails','Gmail drafts','Your outreach Gmail','Email signature']],
+ ['look','Look & layout','Themes and how the app is arranged',['Look','Layout']],
+ ['emails','Emails','How your emails are written',['Deep research emails','Working with a creator right now?','Write ahead','Your selfie (optional)','Your master docs','Samples & testimonials']],
+ ['more','More settings','Backups, YouTube keys, Google Sheet, alerts',[]]];
+function groupSetup(){const L=$('#setupList');if(!L)return;const cards=[...L.children].filter(c=>c.classList.contains('card'));if(!cards.length)return;
+ let open={};try{open=JSON.parse(localStorage.srSetupOpen||'{}')}catch(e){}
+ const title=c=>{const b=c.querySelector('b');return b?b.textContent.trim():''};
+ const box={};SGROUPS.forEach(([k,n,d])=>{const el=document.createElement(k=='start'?'div':'details');el.className='sgrp';el.dataset.g=k;
+  if(k=='start')el.innerHTML='<div class="sgh">'+n+'</div>';else{el.innerHTML='<summary><span class="sgn">'+n+'</span><span class="sgd">'+d+'</span><span class="sgc"></span></summary>';if(open[k])el.open=true;
+   el.addEventListener('toggle',()=>{open[k]=el.open;try{localStorage.srSetupOpen=JSON.stringify(open)}catch(e){}})}
+  box[k]=el;L.appendChild(el)});
+ cards.forEach(c=>{const t=title(c);const g=(SGROUPS.find(x=>x[3].includes(t))||['more'])[0];box[g].appendChild(c)});
+ let n=0;$$('#setupList .st:not(.ok)').forEach(x=>{if(/^\d+$/.test(x.textContent.trim()))x.textContent=++n});
+ SGROUPS.forEach(([k])=>{if(k=='start')return;const todo=box[k].querySelectorAll('.st:not(.ok)').length;
+  if(!box[k].querySelector('.card'))box[k].remove()})}
+
+/* lead panel: "About this channel" stays open or closed the way you left it */
+(()=>{const d=document.getElementById('dAbout');if(!d)return;try{d.open=localStorage.srAbout==='1'}catch(e){}d.addEventListener('toggle',()=>{try{localStorage.srAbout=d.open?'1':'0'}catch(e){}})})();
+
+/* Leads: sort / signal filter / find emails / has-email live under one Filters button */
+function lFiltUI(){const n=($('#lsig').value?1:0)+($('#lsort').value!='score'?1:0);const d=$('#lFiltN');d.textContent=n||'';d.classList.toggle('on',!!n)}
+(()=>{const M=$('#lMore'),B=$('#lFilt');if(!M||!B)return;let o=false;try{o=localStorage.srLFilt==='1'}catch(e){}
+ const set=v=>{M.classList.toggle('on',v);B.classList.toggle('on',v);try{localStorage.srLFilt=v?'1':'0'}catch(e){}};set(o);
+ B.onclick=()=>set(!M.classList.contains('on'));['lsig','lsort'].forEach(i=>$('#'+i).addEventListener('change',lFiltUI));setTimeout(lFiltUI,1500)})();
 /* SETUP */
 const ok=b=>b?`<div class="st ok">${I.check}</div>`:'';
 async function renderSetup(){SS=await api().setup_status();const s=SS,c=s.claude||{};let i=0;const n=()=>++i;
@@ -1042,6 +1103,7 @@ async function renderSetup(){SS=await api().setup_status();const s=SS,c=s.claude
   N.topic?'<div style="display:flex;gap:6px"><button class="btn sm" id="nTest">Send a test</button><button class="btn sm ghost" id="nOff">Turn off</button></div>':'<button class="btn sm" id="nOn">Turn on</button>');
  h+=card(!!(LI.samples||LI.testimonials),'Samples & testimonials','One per line. The email gets a button to add the best match for their niche.','',`<div style="margin:12px 0 0 50px;display:grid;gap:8px"><div class="field"><span>Samples: <i>niche words | link</i></span><textarea class="in" id="lSamples" rows="3" placeholder="gaming, game, lore | https://youtu.be/...&#10;cooking, food, recipe | https://youtu.be/...">${esc(LI.samples)}</textarea></div><div class="field"><span>Testimonials: <i>niche words | what they said | who</i></span><textarea class="in" id="lTesti" rows="3" placeholder="golf, coaching | Ritch made my videos so much tighter | Coach Mike">${esc(LI.testimonials)}</textarea></div><div><button class="btn sm" id="lSave">Save</button></div></div>`);
  $('#setupList').innerHTML=h;
+ groupSetup();
  $$('#setupList [data-u]').forEach(a=>a.onclick=e=>{e.preventDefault();api().open(a.dataset.u)});
  $$('[data-doc]').forEach(b=>b.onclick=async()=>{const r=await api().replace_doc(b.dataset.doc);if(!r)return;if(r.error)return toast(r.error,'err');toast('Updated, '+r.words.toLocaleString()+' words. Claude uses it from now on.','okk');renderSetup()});
  $('#wOn')&&($('#wOn').onclick=async()=>{const r=await api().set_warmup($('#wStart').value.trim());if(r.error)return toast(r.error,'err');toast(`Warm-up on: ${r.limit} cold emails today`,'okk');warmPill();renderSetup()});
