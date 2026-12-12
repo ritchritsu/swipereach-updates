@@ -157,6 +157,28 @@ STYLES['deep'] = (
  "SUBJECTS: 'your [specific video topic] video' style: lowercase, under 40 chars, no numbers, no question mark, no emojis, no '!'. "
  "Best one in \"subject\", 3 different ones in \"subjects\".\n"
  "SOURCES: also return \"sources\": one entry per claim in your opener, [{\"claim\": \"the words you used\", \"video\": \"exact title it came from, or 'viewer comments' / 'channel history'\"}], so Ritch can check every line before a reply or a call.")
+# insight only: Editor Josh's outreach lesson word for word: personal reference, praise, ONE insight, a curious invite.
+# No pitch, no offer of an edit (that's for warm leads), no 'I'm an editor', no price. Built from the deep research brief.
+STYLES['insight'] = (
+ "INSIGHT ONLY (Editor Josh's outreach formula). The app adds 'Hey [name],' and puts the picture of their video between your two parts.\n"
+ "\"body\" = the opener, 2-3 warm sentences, 30-50 words: 1) PERSONAL REFERENCE + PRAISE: a real, specific reaction to their latest video as a viewer "
+ "('Just finished your ___ video,' / 'Your ___ video was so good,') naming one concrete strength from the brief. 2) INSIGHT: the ONE pattern from the brief's "
+ "leverage_point / weak_spots, said gently and specifically as something you noticed, never as a flaw list ('the only spot where it slows down is ___', "
+ "'the loop you set up early doesn't fully pay off before the next scene'). Paraphrase the brief, never invent.\n"
+ "\"invite\" = ONE short curious invitation, max 20 words, that hints you have an idea without explaining it, ending in a question: "
+ "'I have an idea that keeps that tension building without forcing the pace. Want me to show you?' / 'I know a clean way to keep the focus on the takeaway. Want to see it?'\n"
+ "NEVER pitch editing, never offer an edit or a sample, never say you're an editor, never mention price, links, your clients or your availability. No em-dashes. TIMES_RULE\n"
+ "SUBJECTS: curiosity + specificity about THEM, never about you, lowercase, under 45 chars, no emojis, no '!': 'noticed something in your last upload', "
+ "'saw something subtle in your [topic] video', 'something in your intro pacing'. Best one in \"subject\", 3 different ones in \"subjects\".\n"
+ "SOURCES: also return \"sources\": [{\"claim\": \"\", \"video\": \"exact title, or 'viewer comments' / 'channel history'\"}] for every claim.")
+INVITES = ["I have an idea that could make that part hit even harder. Want me to show you?", "I know a simple way to keep that energy going the whole way through. Want to see it?",
+           "I have a small idea for that spot that could keep more people watching. Want me to show you what I mean?"]
+def insight_body(lead, opener, invite):
+    n = (lead.get('first_name') or '').strip()
+    opener = re.sub(r'(?is)^\s*(hey|hi|hello)\b[^,\n]*,\s*', '', opener or '').strip()
+    opener = re.sub(r'(?i)\s*\[IMAGE\]\s*', ' ', opener).strip()
+    invite = (invite or '').strip() or _pick(lead, INVITES, 'inv')
+    return f"Hey{' ' + n if n else ''},\n\n{opener}\n\n[IMAGE]\n\n{invite}"
 _TIMES_ON = "TIMES: you may name the brief's best_moment with its time in sentence 2 ('the bit at 3:12 where ___'), only a time that's in the brief. No time in subjects."
 _TIMES_OFF = "TIMES: never write a timestamp or exact time anywhere (no 'at 3:12', no 'm:ss'), in the body or the subjects."
 def deep_times(): return bool(C.load_settings().get('deep_times'))
@@ -250,8 +272,8 @@ def build_prompt(lead, mode='OPEN', extra='', style='ask'):
         'their_email': lead.get('email') or '', 'other_contacts': (lead.get('contacts') or '')[:300],
         'latest_video_transcript_excerpt': lead.get('transcript') or '(not available, go off the title)',
     }
-    if style in ('best', 'deep'): facts['SITUATION'] = situation(lead)
-    if style == 'deep':
+    if style in ('best', 'deep', 'insight'): facts['SITUATION'] = situation(lead)
+    if style in ('deep', 'insight'):
         R = lead.get('research') or {}; b = R.get('brief') or {}
         keys = ('summary', 'journey', 'change_over_time', 'viewers_say', 'strengths', 'personality', 'curiosity_line') + (('best_moment',) if deep_times() else ())
         facts['RESEARCH_BRIEF (from going through their channel)'] = {k: b.get(k) for k in keys if b.get(k)}
@@ -262,7 +284,7 @@ def build_prompt(lead, mode='OPEN', extra='', style='ask'):
         if not b.get('curiosity_line') and b.get('leverage_point'): facts['RESEARCH_BRIEF (from going through their channel)']['leverage_point (hint at it lightly and kindly, never as a flaw)'] = b['leverage_point']
         facts['videos_read'] = [f"{v.get('group')}: {v.get('title')}" for v in (R.get('videos') or [])]
     return (_master(COLD_SECTIONS) + "\n\n" +   # the outreach doc's cold-email ideas are written into the STYLE below (saves ~5k tokens)
-        "\n\n=====\n" + VOICE + "TASK: COLD OUTREACH EMAIL (they are not hiring). CAPACITY MODE: " + mode + ".\nSTYLE: " + (STYLES['deep'].replace('TIMES_RULE', _TIMES_ON if deep_times() else _TIMES_OFF) if style == 'deep' else STYLES.get(style, STYLES['ask'])) + "\n"
+        "\n\n=====\n" + VOICE + "TASK: COLD OUTREACH EMAIL (they are not hiring). CAPACITY MODE: " + mode + ".\nSTYLE: " + (STYLES[style].replace('TIMES_RULE', _TIMES_ON if deep_times() else _TIMES_OFF) if style in ('deep', 'insight') else STYLES.get(style, STYLES['ask'])) + "\n"
         "Lead facts (real, use only these, never invent):\n" + json.dumps(facts, ensure_ascii=False, indent=1) +
         "\nThe specific detail must come from their latest video: if the transcript excerpt is there, tie it to ONE real moment, habit or point from it "
         "(paraphrase, never invent anything not in it). Generic praise ('love your content', 'great videos') is banned. Readable in 10 seconds. "
@@ -275,7 +297,7 @@ def build_prompt(lead, mode='OPEN', extra='', style='ask'):
         + (("A pic of their video on Ritch's monitor goes where you put [IMAGE].\n" if _img_mode(lead) != 'frame' else
              "PICTURE OVERRIDE: the picture is just a still frame from their video (no monitor, no selfie). Introduce it as that moment, e.g. 'this bit here:' "
              "or 'especially this part:', never mention a screen or monitor. Still put [IMAGE] alone on its own line.\n") if style in ('ask', 'proof') else '') +
-        _winners() + "Reply ONLY with JSON: {\"subject\": \"...\", " + ('\"subjects\": [\"\", \"\", \"\"], ' if style in ('best', 'deep') else '') + "\"body\": \"...\", " + ('\"sources\": [{\"claim\": \"\", \"video\": \"\"}], ' if style == 'deep' else '') + "\"first_name\": \"\", \"name_evidence\": \"\"}")
+        _winners() + "Reply ONLY with JSON: {\"subject\": \"...\", " + ('\"subjects\": [\"\", \"\", \"\"], ' if style in ('best', 'deep', 'insight') else '') + "\"body\": \"...\", " + ('\"invite\": \"...\", ' if style == 'insight' else '') + ('\"sources\": [{\"claim\": \"\", \"video\": \"\"}], ' if style in ('deep', 'insight') else '') + "\"first_name\": \"\", \"name_evidence\": \"\"}")
 
 NAME_RULES = ("FIRST NAME: work out the channel owner's real first name from the evidence (channel name like 'Rick Shiels Golf', 'I'm Sarah' in the about text, "
               "sign-offs, the email address like craig@..., 'Coach X'/'Dr. X' where X is clearly a first name, names in video titles). "
@@ -532,15 +554,19 @@ def write_email(lead, mode='OPEN', extra='', engine='auto', style='ask'):
             d = _parse(ask_claude(prompt) if e == 'claude' else ask_api(prompt) if e == 'api' else ask_ollama(prompt))
             if d:
                 d['body'] = fix(d['body']); d['subject'] = fix(d['subject'])
-                if style in ('best', 'deep'):   # Claude wrote only the opener: your greeting, picture and closing go around it
+                if style in ('best', 'deep', 'insight'):   # Claude wrote only the opener: your greeting, picture and closing go around it
                     if d.get('first_name') and not lead.get('first_name'): lead = dict(lead, first_name=d['first_name'])
-                    d['body'] = best_body(lead, d['body'])
+                    d['body'] = insight_body(lead, d['body'], fix(str(d.get('invite') or ''))) if style == 'insight' else best_body(lead, d['body'])
                     d['subjects'] = [fix(str(x)) for x in (d.get('subjects') or []) if x][:3] or [d['subject']]
                 d.update(engine=e, issues=check(d['subject'], d['body'], lead, style), warning='; '.join(errs), transcript=bool(lead.get('transcript')), style=style); return d
             errs.append(e + ': unreadable reply')
         except Exception as x: errs.append(f'{e}: {x}')
     _ailog(f"{lead.get('title') or lead.get('channel_id')}: AI didn't write it, used the template. " + ('; '.join(errs) or 'no AI engine chosen'))
-    d = template(lead); d.update(engine='template', issues=check(d['subject'], d['body'], lead, 'deep' if d.get('from_research') else 'best'), warning='; '.join(errs) or 'no AI engine chosen', style='deep' if d.get('from_research') else 'best'); return d
+    d = template(lead)
+    if style == 'insight' and d.get('from_research'):   # no AI: same warm opener, Josh's curious invite instead of your closing
+        d['body'] = insight_body(lead, warm_opener(lead)[0], ''); d['subject'] = 'noticed something in your last upload'
+        d.update(engine='template', issues=check(d['subject'], d['body'], lead, 'insight'), warning='; '.join(errs) or 'no AI engine chosen', style='insight'); return d
+    d.update(engine='template', issues=check(d['subject'], d['body'], lead, 'deep' if d.get('from_research') else 'best'), warning='; '.join(errs) or 'no AI engine chosen', style='deep' if d.get('from_research') else 'best'); return d
 
 def _ailog(msg):
     """logs/ai.log: why an email fell back to the no-AI template (Claude limit, not logged in, offline...)"""
@@ -559,7 +585,7 @@ BANNED = [(r'no pressure', '"no pressure" is banned'), (r'wishing you the best',
           (r"\bedit\w* (long-?form )?(educational|documentary|talking[- ]head|vlog|gaming|strategy[- ]gaming|commentary)\b[^.]{0,40}\bfor (a|one|another) (creator|client|channel)", 'keep your client vague: "I edit long-form videos for a creator"'),
           (r'\b\d+(\.\d+)?\s*%|\bgrew (a|the|my)\b|\b\d+k views\b|increase(d)? (your )?(views|retention)|maximi[sz]e retention', 'no outcome/view claims'),
           (r'^(best|cheers|thanks|regards)?,?\s*\n?\s*ritch\s*$', 'no sign-off (signature is automatic)')]
-LIMITS = {'best': (40, 120, 'best-of-both ~70-100 words'), 'deep': (70, 125, 'deep research ~100 words, under 120'), 'flick': (70, 160, 'Flick-style ~120 words'), 'ask': (25, 60, 'ask-first ~45 words'), 'proof': (30, 75, 'cold ~55, under ~70 words'), 'warm': (35, 95, 'warm email 50-90 words'),
+LIMITS = {'insight': (30, 95, 'insight only ~60-80 words'), 'best': (40, 120, 'best-of-both ~70-100 words'), 'deep': (70, 125, 'deep research ~100 words, under 120'), 'flick': (70, 160, 'Flick-style ~120 words'), 'ask': (25, 60, 'ask-first ~45 words'), 'proof': (30, 75, 'cold ~55, under ~70 words'), 'warm': (35, 95, 'warm email 50-90 words'),
           'dm': (12, 45, 'warm DM ~35 words'), 'followup': (3, 40, 'follow-up under 2 sentences')}
 def fix(t):  # silent safe fixes
     return re.sub(r'\s*[\u2014\u2013]\s*', ', ', t or '').replace(' ,', ',')
@@ -584,8 +610,11 @@ def check(subject, body, lead=None, style='ask'):
     if len(links) > 2: out.append(f'{len(links)} links (one, two max)')
     if style == 'proof' and not links: out.append('add one matching sample link')
     if style == 'ask' and links: out.append('ask-first has no links')
-    if style in ('best', 'deep') and links: out.append('no links in a first cold email (send samples once they reply)')
-    if style in ('ask', 'proof', 'best', 'deep', 'flick'):   # course rules for cold emails
+    if style in ('best', 'deep', 'insight') and links: out.append('no links in a first cold email (send samples once they reply)')
+    if style == 'insight':   # Josh: never pitch editing in the first message
+        if re.search(r"\b(i'?m an? (video )?editor|i edit\b|my editing|send (you |over )?(a |an )?(quick |short )?(edit|sample)|15-20 second|hire me|work together)\b", body, re.I): out.append('insight only: no pitch, no offer of an edit')
+        if body.count('?') > 1: out.append('one question only (the invite)')
+    if style in ('ask', 'proof', 'best', 'deep', 'flick', 'insight'):   # course rules for cold emails
         if re.search(r'\$\s?\d|\b\d+\s?(usd|dollars|bucks)\b|\bmy rates?\b|\bper video\b', body, re.I): out.append('no price in a cold email (talk price once they reply)')
         if re.search(r"\b(available immediately|hope this isn'?t too much|sorry to bother|sorry for (the|this) (long )?email|i know you'?re (very |really )?busy|any chance you'?d|i'?d really appreciate (it|any)|please (consider|give me a chance)|desperate)\b", body, re.I):
             out.append('sounds needy (cut the apology / "available immediately")')
@@ -594,7 +623,7 @@ def check(subject, body, lead=None, style='ask'):
         if body.count('?') > 1: out.append('one question only (the ask)')
         if subject and re.search(r'\d|\?', subject): out.append('subject: no numbers or question mark')
         if re.search(r'\b(3|three|9|nine) (most )?(popular|recent|oldest|newest|of your) |\b(checked|researched|analy[sz]ed|studied) (out )?(\w+ )?(of )?your (videos|channel)\b', body, re.I): out.append("don't say you checked their videos, show it")
-    if style in ('ask', 'proof', 'flick', 'best', 'deep') and not re.search(r'\?|reply|👍|sure', body[-260:], re.I): out.append('end with one easy ask')
+    if style in ('ask', 'proof', 'flick', 'best', 'deep', 'insight') and not re.search(r'\?|reply|👍|sure', body[-260:], re.I): out.append('end with one easy ask')
     if style == 'flick' and re.search(r'\{(name|niche|compliment|video)\}', body): out.append('a field is still empty')
     if lead and re.search(r'\bstart right away\b', body, re.I) and C.load_settings().get('capacity', 'OPEN') != 'OPEN':
         out.append('"start right away" only in OPEN mode')
@@ -697,6 +726,11 @@ def _stream(vid):
         try: json.dump({'dur': dur, 'url': url, 'exp': exp, 'hdr': hdr}, open(f, 'w', encoding='utf-8'))
         except Exception: pass
         return st
+
+def _noisy(t):
+    """error text without the page-long YouTube links, keeping the part that says what went wrong"""
+    t = re.sub(r'https?://\S+', '<link>', str(t or '')); t = re.sub(r'\s+', ' ', t).strip()
+    return t[:500]
 
 def _flog(msg):
     """frame problems go to SwipeReach\\logs\\frames.log so they can be fixed (YouTube changes things often)"""
@@ -812,7 +846,7 @@ def real_frame(lead, i=1):
         if (r.returncode or not os.path.exists(tmp)) and k == 0:   # refused (403 / empty): one quick try letting yt-dlp fetch 2 seconds itself
             r = _frame_via_ytdlp(vid, t, tmp, ff) or r
         if r.returncode or not os.path.exists(tmp):
-            _flog(f'{vid} frame {i}@{t:.0f}s: ffmpeg ' + (r.stderr or b'').decode('utf-8', 'ignore').strip()[-300:])
+            _flog(f'{vid} frame {i}@{t:.0f}s: ffmpeg ' + _noisy((r.stderr or b'').decode('utf-8', 'ignore') if isinstance(r.stderr, bytes) else str(r.stderr or '')))
             if not best: _FBLOCK[vid] = time.time(); _STREAM.pop(vid, None)   # blocked: stop here (no more minute-long retries); other tiles answer instantly
             break
         im = Image.open(tmp).convert('L'); s_ = ImageStat.Stat(im); score = s_.stddev[0] + min(s_.mean[0], 90) / 3
@@ -830,15 +864,16 @@ def _frame_via_ytdlp(vid, t, out, ff):
     if time.time() - _FBLOCK.get(vid, 0) < 1800: return None
     for cmd in list(_ytdlp_cmds())[:1]:   # one quick try only
         try:
-            subprocess.run(cmd + ['--no-warnings', '--no-playlist', '-f', 'bv*[height<=720][ext=mp4]/bv*[height<=720]/b[height<=720]/b',
+            p_ = subprocess.run(cmd + ['--no-warnings', '--no-playlist', '-f', 'bv*[height<=720][ext=mp4]/bv*[height<=720]/b[height<=720]/18/b',
                                   '--download-sections', f'*{t:.0f}-{t + 2:.0f}', '--ffmpeg-location', ff, '-o', clip, '--force-overwrites',
-                                  'https://www.youtube.com/watch?v=' + vid], capture_output=True, timeout=25, creationflags=NOFLAGS)
+                                  'https://www.youtube.com/watch?v=' + vid], capture_output=True, text=True, timeout=75, creationflags=NOFLAGS)
+            if not (os.path.exists(clip) and os.path.getsize(clip) > 1000): _flog(f'{vid}: yt-dlp clip got nothing: ' + _noisy(p_.stderr or p_.stdout or ''))
             if os.path.exists(clip) and os.path.getsize(clip) > 1000:
                 r = subprocess.run([ff, '-hide_banner', '-loglevel', 'error', '-i', clip, '-frames:v', '1', '-q:v', '2', '-y', out], capture_output=True, timeout=30, creationflags=NOFLAGS)
                 try: os.remove(clip)
                 except Exception: pass
                 return r
-        except Exception as e: _flog(f'{vid}: yt-dlp clip fallback {e}')
+        except Exception as e: _flog(f'{vid}: yt-dlp clip fallback ' + _noisy(str(e)))
     return None
 
 def prefetch_frames(lead):
@@ -1281,7 +1316,7 @@ FU_VARIANTS = {   # Ritch's own follow-ups (stage A, no reply yet: 3 max, 1-2-2 
    [lambda n: "Happy to start with a quick trial if that makes it an easier call", lambda n: "Happy to start with a quick trial on a short section if that makes it an easier call"],
    [lambda n: "One last note, if the timing works out down the line, feel free to reach out anytime!\n\n- Ritch", lambda n: "One last note, if the timing works out down the line, feel free to reach out anytime!\n\n- Ritch"]],
 }
-FU_STYLE = {'flick': 'ask', 'best': 'ask', 'deep': 'ask'}   # both offered a 15-20 second edit, so the ask-first follow-ups fit
+FU_STYLE = {'flick': 'ask', 'best': 'ask', 'deep': 'ask', 'insight': 'ask'}   # both offered a 15-20 second edit, so the ask-first follow-ups fit
 def fu_text(i, name='', style='ask', lead=None):
     if style in ('best', 'deep') and lead and situation(lead)['awareness'].startswith('hiring'): style = 'warm'   # that email asked "still looking?"
     style = FU_STYLE.get(style, style)

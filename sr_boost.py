@@ -338,9 +338,10 @@ def lookalikes(run, seeds=None, max_seeds=25):
             cand = [c for c in dict.fromkeys(ids) if c != cid and c not in existing and c not in processed]
             existing.update(cand)
         mode = s.get('mode') if s.get('mode') in ('business', 'creators') else 'business'
-        cand = run._prefilter(cand, run.creator(mode, s.get('niche')), S)
+        sn = s.get('search_niche') or s.get('niche')
+        cand = run._prefilter(cand, run.creator(mode, sn), S)
         run.log(f'like {s.get("title")}: {len(ids)} related channels, {len(cand)} worth checking')
-        for c, lead in run._check_many(cand, mode, s.get('niche') or 'similar', 'lookalike: ' + (s.get('title') or ''), S):
+        for c, lead in run._check_many(cand, mode, sn or 'similar', 'lookalike: ' + (s.get('title') or ''), S):
             with lk:
                 cnt['checked'] += 1
                 if lead:
@@ -489,22 +490,40 @@ def kind_of(reply):
     return 'question'
 
 
+def call_slots(lead, n=2):
+    """two specific times for a quick call, in THEIR time (Josh: 'I'm free Tuesday at 2PM or Thursday at 4PM'). Setting call_slots overrides."""
+    own = (C.load_settings().get('call_slots') or '').strip()
+    if own: return own
+    off = TZ.get(str(lead.get('country') or '').upper(), -5)
+    local = datetime.now(timezone.utc) + timedelta(hours=off); out = []; d = local + timedelta(days=1)
+    hours = [14, 16]
+    while len(out) < n:
+        d += timedelta(days=1)
+        if d.weekday() < 5: out.append(f"{d.strftime('%A')} at {(hours[len(out)] - 1) % 12 + 1} {'PM' if hours[len(out)] >= 12 else 'AM'}")
+    return ' or '.join(out) + ' your time'
+
+
 def reply_text(lead, reply):
     """their reply -> your answer: Claude with your master doc when it can, otherwise your own short templates"""
     import sr_compose as X
     k = kind_of(reply); n = lead.get('first_name') or ''; p = price(lead)
     trial = lead.get('status') in ('pitched', 'client') or bool(lead.get('sample_sent'))   # they've seen the 15-20 s edit
-    tmpl = {'sure': f"Awesome{', ' + n if n else ''}! I'll get started on it and send it over in the next day or two 🙂 Is there a video you'd like me to use, or should I pick one?",
+    slots = call_slots(lead); ins = (lead.get('outreach') or {}).get('style') == 'insight'
+    tmpl = {'sure': (f"Awesome{', ' + n if n else ''}! I'll put together a quick 15-20 second version so you can see exactly what I mean, and send it over in the next day or two 🙂 "
+                     f"Happy to walk you through it on a quick call too. I'm free {slots}." if ins else
+                     f"Awesome{', ' + n if n else ''}! I'll get started on it and send it over in the next day or two 🙂 Is there a video you'd like me to use, or should I pick one?"),
             'price': f"Great question! For videos like yours I usually charge around {re.sub(r' per .*$', '', p['text'])} per video ({p.get('monthly', '')} as a monthly setup), depending on length and how much "
                      f"editing it needs. Happy to do the first short sample free so you can see if it's a fit. Want me to send it over?",
-            'price_later': f"Happy to go over that{', ' + n if n else ''}! Easiest is I send the 15-20 second edit first so you can see if the style fits, then I'll give you a price that matches what you need. Sound good?",
+            'price_later': f"Good question{', ' + n if n else ''}! It depends on the length and how much editing each video needs. Easiest is I send the 15-20 second edit first so you can see the fit, then we hop on a quick call and I'll give you a price that matches. I'm free {slots}.",
             'no': "Totally understand, thanks for getting back to me! If anything changes down the line, feel free to reach out anytime.",
-            'question': f"Thanks for getting back to me{', ' + n if n else ''}! "}
+            'question': f"Thanks for getting back to me{', ' + n if n else ''}! Easiest is a quick call so I can answer properly. I'm free {slots}."}
     try:
         prompt = (X.VOICE + "\nYou are replying, as Ritch (long-form video editor), to a creator who answered his cold email. Use Ritch's rules below. "
                   "Short (under 80 words), warm, human, no sign-off, no subject. If they said yes to the free 15-20 second sample, say you'll send it in a day or two. "
                   + (f"If they ask about price, a fair range for them is {p['text']}, and as an anchor {p.get('monthly', '')} as a regular monthly setup (only give prices if they asked). " if trial else
-                     "NO PRICE YET: they haven't seen the free 15-20 second edit. If they ask about price, say you'll send the edit first so they can see the fit, then a price that matches. ") +
+                     "NO PRICE YET: they haven't seen the free 15-20 second edit. If they ask about price, say it depends on length and complexity, you'll send the edit first so they can see the fit, then a price on a quick call. ") +
+                  f"Editor Josh's rule: once they reply, the goal is a quick call. Don't explain what you do or type paragraphs. When it fits (price, questions, or after the edit), offer two specific times: 'I'm free {slots}.' " +
+                  ("They answered an insight email ('want me to show you?'): if they said yes, say you'll put together a quick 15-20 second version showing exactly what you meant, send it in a day or two, and offer the call times. " if ins else '') +
                   "If they said sure, either say you'll send the edit in a day or two or ask what style they'd like. If they decline, be gracious in one or two lines.\n"
                   "Ritch's rules:\n" + X._rules()[:6000] + f"\n\nTheir channel: {lead.get('title')} ({lead.get('niche')}). Their reply:\n<<<\n{reply}\n>>>\n"
                   'Reply ONLY with JSON: {"body": ""}')
@@ -636,6 +655,9 @@ def send_due():
     S = C.load_settings(); q = S.get('send_queue') or []; now = datetime.now(timezone.utc); sent, keep, errs = [], [], []
     for x in q:
         if _dt(x['at']) and _dt(x['at']) <= now:
+            ld = next((l for l in C.leads_ro() if l.get('channel_id') == x['cid']), {}) or {}
+            if ld.get('status') in ('replied', 'pitched', 'meeting', 'client', 'no_answer', 'bounced', 'not_interested'):
+                continue   # they answered (or it ended) since this was timed: drop it, leave the draft for you
             try:
                 X.gmail().users().drafts().send(userId='me', body={'id': x['draft_id']}).execute(); sent.append(x['cid'])
             except Exception as e:
@@ -759,6 +781,7 @@ def today(n=None, wait=False):
         if 'slowing' in sig or 'may be overwhelmed' in r: pts += 10; why.append('uploads slowing down')
         if (l.get('growth_x') or 0) >= 1.6: pts += 8; why.append(f"recent video at {l['growth_x']}x usual views")
         if 'pays_editor' in sig or 'credits an editor' in r: pts += 6; why.append('already pays an editor')
+        if (l.get('fresh') or {}).get('why'): pts += 9; why.append('just started ' + l['fresh']['why'])
         if (l.get('email_check') or {}).get('ok') is True: pts += 3
         if is_agency(l.get('email')): pts -= 12; why.append('agency email (may not reach them)')
         u = (l.get('email') or '').split('@')[0].lower()
@@ -938,8 +961,10 @@ def care_nudge(l, now=None):
 # =====================================================================================================
 def weekly(days=7):
     import sr_brain as B
-    since = datetime.now(timezone.utc) - timedelta(days=days); L = C.leads_ro()
+    now = datetime.now(timezone.utc); since = now - timedelta(days=days); L = C.leads_ro()
     ins = lambda s: (_dt(s) or datetime(1970, 1, 1, tzinfo=timezone.utc)) >= since
+    prev = lambda s: since - timedelta(days=days) <= (_dt(s) or datetime(1970, 1, 1, tzinfo=timezone.utc)) < since
+    hit = lambda l, sts, f: any(h.get('status') in sts and f(h.get('t')) for h in (l.get('history') or []))
     sent = sum(1 for l in L if ins((l.get('outreach') or {}).get('sent_at')))
     fus = sum(1 for l in L for t in ((l.get('outreach') or {}).get('followups') or []) if ins(t))
     rep = [l for l in L if any(h.get('status') in REPLIED and ins(h.get('t')) for h in (l.get('history') or []))]
@@ -948,5 +973,96 @@ def weekly(days=7):
     for l in rep: niches[l.get('niche') or '?'] = niches.get(l.get('niche') or '?', 0) + 1
     try: top = [x['q'] for x in B.summary()['top'][:3]]
     except Exception: top = []
+    # scoreboard: this week vs last week, closes, and which email style gets replies (all time: a style needs volume to judge)
+    sent_p = sum(1 for l in L if prev((l.get('outreach') or {}).get('sent_at')))
+    rep_p = sum(1 for l in L if hit(l, REPLIED, prev))
+    closes = [l.get('title') for l in L if hit(l, ('client', 'won'), ins)]
+    pitched = sum(1 for l in L if hit(l, ('pitched', 'meeting'), ins))
+    st = {}
+    for l in L:
+        o = l.get('outreach') or {}
+        if not o.get('sent_at') or not o.get('style'): continue
+        a = st.setdefault(o['style'], [0, 0, 0]); a[0] += 1; a[1] += l.get('status') in REPLIED; a[2] += l.get('status') in ('client', 'won')
+    styles = sorted(({'k': k, 'sent': a[0], 'replied': a[1], 'clients': a[2], 'rate': round(100 * a[1] / a[0])} for k, a in st.items()), key=lambda r: (-r['rate'], -r['sent']))
+    judged = [r for r in styles if r['sent'] >= 5]
+    week_st = {}
+    for l in L:
+        o = l.get('outreach') or {}
+        if ins(o.get('sent_at')) and o.get('style'): week_st[o['style']] = week_st.get(o['style'], 0) + 1
     return {'sent': sent, 'followups': fus, 'replies': len(rep), 'reply_names': [l.get('title') for l in rep][:8], 'new_leads': added,
-            'rate': round(100 * len(rep) / sent) if sent else 0, 'best_niches': sorted(niches, key=lambda k: -niches[k])[:3], 'best_searches': top}
+            'rate': round(100 * len(rep) / sent) if sent else 0, 'best_niches': sorted(niches, key=lambda k: -niches[k])[:3], 'best_searches': top,
+            'sent_prev': sent_p, 'replies_prev': rep_p, 'closes': len(closes), 'close_names': closes[:6], 'pitched': pitched,
+            'styles': styles, 'best_style': judged[0] if judged else None, 'week_styles': week_st,
+            'lookalikes': sum(1 for l in L if ins(l.get('added')) and str(l.get('query') or '').startswith(('lookalike', 'similar to'))),
+            'waking': sum(1 for l in L if ins((l.get('fresh') or {}).get('t')))}
+
+
+
+# =====================================================================================================
+# FRESH-CHANNEL WATCH: leads that just started growing fast or posting more (daily, 1 quota unit per 50 channels)
+# =====================================================================================================
+WATCH = ('new', 'drafted', 'contacted', 'followup', 'no_answer')
+
+def _days(a, b):
+    try: return (datetime.fromisoformat(b[:10]) - datetime.fromisoformat(a[:10])).days
+    except Exception: return 0
+
+def fresh_why(h, now, base=None):
+    """h: [[date, subs, videos], ...] at least 6 days apart (oldest first); now: today's point. -> reason or ''"""
+    why = []
+    refs = [p for p in h if 7 <= _days(p[0], now[0]) <= 60 and p[1]]
+    if not refs and base and base[1] and 7 <= _days(base[0], now[0]) <= 90: refs = [base]
+    if refs and now[1]:
+        r = refs[0]; d = _days(r[0], now[0]); gain = now[1] - r[1]
+        if r[1] >= 500 and gain >= 500 and gain / r[1] * 30 / d >= 0.15:
+            why.append(f"growing fast: subscribers up {round(100 * gain / r[1])}% in {d} days ({_k(r[1])} to {_k(now[1])})")
+    pts = [p for p in h if p[2] is not None] + ([now] if now[2] is not None else [])
+    if len(pts) >= 3:
+        a, b, c = pts[0], pts[-2], pts[-1]
+        d_old, d_new = _days(a[0], b[0]), _days(b[0], c[0])
+        if d_old >= 6 and d_new >= 5:
+            r_old = max((b[2] - a[2]) / d_old, 1 / 30); r_new = (c[2] - b[2]) / d_new
+            if r_new * 7 >= 2 and r_new >= 2 * r_old:
+                why.append(f"posting more: {c[2] - b[2]} uploads in the last {d_new} days (was about {round(r_old * 7, 1):g} a week)")
+    return '; '.join(why)
+
+def _k(n):
+    n = int(n or 0)
+    return f'{n / 1e6:.1f}M' if n >= 1e6 else f'{n / 1e3:.1f}K' if n >= 1e3 else str(n)
+
+def fresh_watch(max_n=5000):
+    L = C.ls(); today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+    leads = [l for l in C.leads_ro() if l.get('mode') != 'manual' and l.get('status', 'new') in WATCH and str(l.get('channel_id', '')).startswith('UC')
+             and ((l.get('watch') or {}).get('now') or [''])[0] != today][:max_n]
+    stats = {}
+    try: yt = L.get_youtube_service(0)
+    except Exception: return {'checked': 0, 'flagged': []}
+    ids = [l['channel_id'] for l in leads]
+    for i in range(0, len(ids), 50):
+        try: r = yt.channels().list(part='statistics', id=','.join(ids[i:i + 50]), maxResults=50).execute()
+        except Exception: continue
+        for it in r.get('items', []):
+            x = it.get('statistics') or {}
+            stats[it['id']] = (None if x.get('hiddenSubscriberCount') else int(x.get('subscriberCount') or 0), int(x.get('videoCount') or 0))
+    upd, flagged = {}, []
+    for l in leads:
+        s = stats.get(l['channel_id'])
+        if not s: continue
+        w = dict(l.get('watch') or {}); h = list(w.get('h') or []); now = [today, s[0], s[1]]
+        base = [str(l.get('added') or '')[:10], int(l.get('subs') or 0), None] if l.get('added') and l.get('subs') else None
+        why = fresh_why(h, now, base)
+        if not h or _days(h[-1][0], today) >= 6: h.append(now)
+        w = {'h': h[-10:], 'now': now}; u = {'watch': w}
+        if s[0]: u['subs'] = s[0]
+        f = l.get('fresh') or {}
+        if why and f.get('why') != why: u['fresh'] = {'why': why, 't': today}; flagged.append({'cid': l['channel_id'], 'title': l.get('title'), 'why': why})
+        elif not why and f and _days(f.get('t') or today, today) > 21: u['fresh'] = None
+        upd[l['channel_id']] = u
+    def fn(Lx):
+        for x in Lx:
+            if x['channel_id'] in upd:
+                for k, v in upd[x['channel_id']].items():
+                    if v is None: x.pop(k, None)
+                    else: x[k] = v
+    if upd: C.mutate(fn)
+    return {'checked': len(stats), 'flagged': flagged}

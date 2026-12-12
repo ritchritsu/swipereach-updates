@@ -122,7 +122,7 @@ def row_of(l):
     wk = next((re.search(r'([\d.]+) long videos/week', r).group(1) for r in l.get('reasons', []) if 'long videos/week' in r), '')
     gx = l.get('growth_x') or 0
     why = ' · '.join(r for r in l.get('reasons', []) if not r.startswith(('money signals', 'based in')))[:450]
-    typ = 'Manual' if l.get('mode') == 'manual' else ('Creator' if C.Run.creator(l.get('mode'), l.get('niche')) or l.get('mode') == 'creators' else 'Business')
+    typ = 'Manual' if l.get('mode') == 'manual' else ('Creator' if C.Run.creator(l.get('mode'), l.get('search_niche') or l.get('niche')) or l.get('mode') == 'creators' else 'Business')
     d = lambda x: ("'" + str(x)[:10]) if x else ''   # stored as text so it shows 2026-10-28, never 46323
     return [status_label(l), ch, FIT.get(l.get('tier'), ''), l.get('score') if l.get('mode') != 'manual' else '',
             typ, l.get('niche') or '', l.get('subs') or '', l.get('median_views') or '', wk, f'{gx}x' if gx else '',

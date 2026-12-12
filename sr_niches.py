@@ -1342,3 +1342,14 @@ _ci = _B_.get('Experts who teach (high pay)', {}).get('coaches & instructors')
 if _ci is not None:
     _B_['Experts who teach (high pay)']['teachers'] = [q for q in _ci if not any(w in q for w in ('golf', 'tennis', 'swim', 'running', 'strength', 'boxing', 'pilates', 'yoga', 'horse'))]
     _B_['Experts who teach (high pay)'].pop('coaches & instructors')
+
+
+# no cars / motorcycles (Ritsu, Dec 10): drop those niches and any search about them
+import re as _re
+_CAR_Q = _re.compile(r"(?i)\b(cars?|automotive|auto|detailing|motorcycles?|motorbikes?|supercars?|jdm|drift|mechanics?|dirt ?bikes?|trucks?|engine|garage builds?|motorsports?)\b")
+for _m in NICHES.values():
+    for _g in list(_m):
+        for _n in ('auto & detailing', 'cars & engineering', 'cars', 'motorcycles'): _m[_g].pop(_n, None)
+        for _n in list(_m[_g]): _m[_g][_n] = [q for q in _m[_g][_n] if not _CAR_Q.search(q)]
+        for _n in [k for k, v in _m[_g].items() if not v]: _m[_g].pop(_n)
+        if not _m[_g]: _m.pop(_g)

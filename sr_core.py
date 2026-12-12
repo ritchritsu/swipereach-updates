@@ -187,7 +187,7 @@ def _fast_list(name):
     _OSF[name] = out
     return out
 
-def old_signals(text):
+def old_signals(text, bad_text=None):
     """old SwipeReach's money/seller detectors (Patreon, Kajabi, 'book a call', 'I help', '6-figure'...)."""
     L = _LS; hits = []
     if not L or not text: return 0, hits
@@ -201,6 +201,7 @@ def old_signals(text):
         pts = min(12, 3 * len([h for h in hits if h not in ('Linktree', 'Beacons')])) + min(8, 4 * seller) + min(10, 5 * len(strong)) + min(6, 2 * len(mod))
         if seller: hits.append('seller language')
         hits += strong[:1] + mod[:1]
+        if bad_text is not None: lo = bad_text.lower(); text = bad_text
         bad = bool(m('_EXCLUDE_KW_RES'))
         return (-999 if bad else pts), hits
     except Exception: return 0, hits
@@ -329,7 +330,11 @@ def team_signals(info, vids):
     return roles, company
 
 ORG_RE = re.compile(r"(?i)(&\s*company|\bcompany\b|\buniversity\b|\bcollege\b|\binstitute\b|\bmedicine\b|\bhospital\b|\bbbc\b|\bcnn\b|\bnbc\b|\bpbs\b|\bnews\b|\bfoundation\b|\bministry\b|\bgovernment\b|physics ?wallah|\bpw\b|\bbyju|unacademy|mckinsey|deloitte|stanford|harvard|\bmit\b)")
+CARS_RX = re.compile(r"(?i)\b(cars?|car (reviews?|builds?|restoration|detailing|meets?|shows?|vlogs?)|automotive|auto ?detailing|motorcycles?|motorbikes?|moto ?vlogs?|"
+                     r"supercars?|hypercars?|jdm|drift(ing)?|mechanics?|dirt ?bikes?|sport ?bikes?|harley|ducati|porsche|ferrari|lamborghini|mustang|corvette|"
+                     r"horsepower|dyno|engine swap|project car|car guy|petrolhead|motorsports?|nascar|formula ?1|f1|rally|track day)\b")
 AVOID_TOPICS = [
+    (CARS_RX, 'cars / motorcycles (you skip these)'),   # Ritsu, Dec 10
     # Ritch's picks, Oct 31: no money/business coaching, no stock/investing talk, no podcasts, no military history, no family channels
     (re.compile(r"(?i)\b(make money online|passive income|side hustles?|business coach(ing)?|scale your (business|agency)|high[- ]ticket|agency owners?|marketing agency|"
                 r"clickfunnels|amazon fba|copywriting|financial coach(ing)?|money coach(ing)?|money mindset|entrepreneurs?(hip)?|startup founders?|grow your business)\b"), 'money / business coaching (you skip these)'),
@@ -348,7 +353,9 @@ for _d in (BUSINESS_NICHES, CREATOR_NICHES, ALL_NICHES):   # searches that only 
     for _n in list(_d): _d[_n] = [q for q in _d[_n] if not any(rx.search(q) for rx, _ in AVOID_TOPICS)]
 KIDS_CONTENT = re.compile(r"(?i)\b(nursery rhymes?|kids songs?|songs for (kids|children|toddlers|babies)|for (toddlers|preschoolers|babies)|baby songs?|wheels on the bus|abc song|phonics song|learn colou?rs|kids cartoons?|cartoons? for kids|toddler learning|preschool|for kids|kids & toddlers|for children)\b")
 KIDS_GAMING = re.compile(r"(?i)\b(roblox|minecraft|fortnite|(?<!wolf )among us|fall guys|poppy playtime|skibidi|gacha|brookhaven|bedwars|blox ?fruits|pet simulator|toca|bluey|fnaf|five nights|garten of banban)\b")
-NATIVE_EN = {'US', 'GB', 'UK', 'CA', 'AU', 'NZ', 'IE'}   # Ritch: native-English countries only (unknown country is kept)
+NATIVE_EN = {'US', 'GB', 'UK', 'CA', 'AU', 'NZ', 'IE'}
+EN_OK_ABROAD = {'DE', 'NL', 'CH', 'NO', 'SE', 'DK', 'FI', 'IS', 'BE', 'LU', 'AT', 'FR', 'ES', 'IT', 'PT', 'GR', 'PL', 'CZ', 'EE', 'SI', 'MT', 'CY',
+                'SG', 'HK', 'JP', 'KR', 'TW', 'IL', 'AE', 'QA', 'ZA'}   # English-speaking creators living here: budgets are fine   # Ritch: native-English countries only (unknown country is kept)
 LOW_BUDGET_COUNTRIES = {'IN', 'PK', 'BD', 'NP', 'LK', 'ID', 'NG', 'EG', 'KE', 'GH', 'ET', 'VN', 'MM', 'KH', 'TR', 'IR', 'IQ', 'DZ', 'MA'}
 HIGH_PAY_COUNTRIES = {'US', 'GB', 'CA', 'AU', 'NZ', 'IE', 'DE', 'NL', 'CH', 'NO', 'SE', 'DK'}
 def _now(): return datetime.now(timezone.utc)
@@ -442,17 +449,107 @@ def topic_niches(ids):
             t = ([c for c in cats if c not in _TOPIC_GENERIC] or cats or [None])[0]
             if t: out[it['id']] = t.lower()
     return out
+def topic_lists(ids):
+    """all of YouTube's topics for each channel ({channel_id: ['Strategy video game', ...]}); 1 quota unit per 50 channels"""
+    out = {}; ids = [i for i in dict.fromkeys(ids) if i]
+    try: yt = ls().get_youtube_service(0)
+    except Exception: return out
+    for i in range(0, len(ids), 50):
+        try: r = yt.channels().list(part='topicDetails', id=','.join(ids[i:i + 50]), maxResults=50).execute()
+        except Exception: continue
+        for it in r.get('items', []):
+            out[it['id']] = [u.rsplit('/', 1)[-1].replace('_', ' ').replace('%27', "'") for u in (it.get('topicDetails') or {}).get('topicCategories', [])]
+    return out
+def relabel(l, topics=None, titles=None):
+    """fields that give a lead its real category (from its own videos + YouTube's topic; the search is only a tie-breaker)"""
+    import sr_category as K
+    if l.get('niche_lock') or l.get('mode') == 'manual': return {}
+    sn = l.get('search_niche')
+    if sn is None: sn = l.get('niche_old') or l.get('niche') or ''
+    tp = topics if topics is not None else (l.get('yt_topics') or [])
+    if l.get('niche_ai'):   # Claude already read this channel: its answer stands
+        u = {'search_niche': sn}
+        if topics is not None: u['yt_topics'] = topics
+        return u
+    lab, conf, why = K.classify(l.get('title') or '', l.get('about') or '', titles or l.get('video_titles') or [], tp, sn, l.get('query') or '')
+    u = {'niche': lab, 'search_niche': sn, 'niche_conf': conf, 'niche_why': why}
+    if topics is not None: u['yt_topics'] = topics
+    if lab != l.get('niche'): u['proof'] = proof_for(lab, l.get('mode', 'business'))
+    return u
 def _tag_new_soon(ids):
-    """new leads get YouTube's topic as their niche (in the background, a moment after they're added)"""
+    """new leads: add YouTube's topics a moment after they're added and re-check the category with them"""
     def run():
-        T = topic_niches(ids)
+        T = topic_lists(ids)
         if not T: return
         def f(L):
             for l in L:
                 t = T.get(l.get('channel_id'))
-                if t and l.get('mode') != 'manual': l.setdefault('niche_old', l.get('niche')); l['niche'] = t
+                if t is not None: l.update(relabel(l, t))
         mutate(f)
     threading.Thread(target=run, daemon=True).start()
+def ai_categorize(n=40):
+    """Claude (Haiku) reads ~40 channels' video titles + About + YouTube topics and names their category. -> leads done.
+    Raises when no AI is available (the caller retries later)."""
+    import sr_category as K, sr_compose as X
+    todo = [l for l in leads_ro() if l.get('mode') != 'manual' and not l.get('niche_lock') and not l.get('niche_ai') and (l.get('title') or l.get('video_titles'))]
+    if not todo: return 0
+    todo.sort(key=lambda l: ((l.get('status') or 'new') != 'new', l.get('niche_conf') or 0))
+    batch = [get_lead(l['channel_id']) or l for l in todo[:n]]
+    txt, eng = X.ask_ai(K.ai_prompt(batch), timeout=150, light=True)
+    got = K.ai_parse(txt, len(batch))
+    if not got: raise RuntimeError('Claude gave no categories')
+    upd = {}
+    for i, l in enumerate(batch):
+        lab = got.get(i)
+        if not lab: continue
+        u = {'niche': lab, 'niche_ai': eng or 'claude', 'niche_why': 'Claude read their videos', 'niche_conf': 0.95}
+        if lab in ('cars', 'motorcycles') and (l.get('status') or 'new') == 'new': u.update(status='skip', hidden_why='cars / motorcycles (you skip these)')
+        if lab != l.get('niche'): u['proof'] = proof_for(lab, l.get('mode', 'business'))
+        upd[l['channel_id']] = u
+    def f(Lx):
+        for x in Lx:
+            if x['channel_id'] in upd and not x.get('niche_lock'): x.update(upd[x['channel_id']])
+    if upd: mutate(f); sheet_mark()
+    return len(upd)
+def hide_avoided():
+    """leads you haven't contacted that are about a topic you skip (cars / motorcycles...): moved to Skipped, never deleted"""
+    def f(L):
+        n = 0
+        for l in L:
+            if (l.get('status') or 'new') != 'new' or l.get('mode') == 'manual': continue
+            vt = [t for t in (l.get('video_titles') or []) if t]
+            for rx, why in AVOID_TOPICS:
+                if (str(l.get('niche') or '') in ('cars', 'motorcycles') and rx is CARS_RX) or rx.search((l.get('title') or '') + ' ' + (l.get('about') or '')[:400]) or (vt and sum(1 for t in vt if rx.search(t)) >= max(3, len(vt) * 0.35)):
+                    l['status'] = 'skip'; l['hidden_why'] = why; l.setdefault('history', []).append({'t': _now().isoformat()[:19], 'status': 'skip'}); n += 1; break
+        return n
+    n = mutate(f); sheet_mark(); return n
+def fix_categories(fetch=True, progress=None):
+    """one-time: give every saved lead an accurate category. Backs up leads.json first (never deleted)."""
+    try:
+        flush_leads()
+    except Exception: pass
+    bak = LEADS_FILE + '.before_categories2' if os.path.exists(LEADS_FILE + '.before_categories') else LEADS_FILE + '.before_categories'
+    try:
+        if os.path.exists(LEADS_FILE) and not os.path.exists(bak): shutil.copy2(LEADS_FILE, bak)
+    except Exception: pass
+    leads = [l for l in leads_ro() if l.get('mode') != 'manual' and not l.get('niche_lock')]
+    T = topic_lists([l['channel_id'] for l in leads if 'yt_topics' not in l]) if fetch else {}
+    L = ls(); upd = {}
+    for i, l in enumerate(leads):
+        titles = None
+        try:
+            vids = L.load_cached_videos(l['channel_id'], 15)
+            if vids: titles = [v.get('title') or '' for v in vids]
+        except Exception: pass
+        u = relabel(l, T.get(l['channel_id']), titles)
+        if u: upd[l['channel_id']] = u
+        if progress and i % 200 == 0: progress(i, len(leads))
+    changed = sum(1 for l in leads if upd.get(l['channel_id'], {}).get('niche', l.get('niche')) != l.get('niche'))
+    def f(Lx):
+        for x in Lx:
+            if x['channel_id'] in upd: x.update(upd[x['channel_id']])
+    mutate(f); sheet_mark()
+    return {'checked': len(leads), 'changed': changed, 'backup': bak}
 def add_leads(new):
     """several new leads in ONE save (a search finds them in bursts: one write instead of one per lead)"""
     if not new: return 0
@@ -611,18 +708,21 @@ def analyze(info, vids, mode, rules=None):
         if lang not in ('English', 'Unknown'): X.append(f'not English ({lang})')
     except Exception: pass
     if not vids or last_days > 90: X.append('inactive 90+ days')
-    elif vids and len([v for v in long_v if _days(v.get('published_raw') or '') <= 60]) < 2: X.append('fewer than 1 long video a month')
+    elif vids and len([v for v in vids if ((v.get('duration_seconds') or 0) >= 300 or v.get('was_live')) and _days(v.get('published_raw') or '') <= 60]) < 2: X.append('fewer than 1 long video a month')
     cc0 = str(info.get('country') or '').upper()
-    if cc0 and cc0 not in ('N/A', 'NONE') and cc0 not in NATIVE_EN: X.append(f'based in {cc0} (not a native-English country)')
+    if cc0 and cc0 not in ('N/A', 'NONE') and cc0 not in NATIVE_EN:
+        if cc0 in EN_OK_ABROAD: R.append(f'based in {cc0} (English channel)')
+        else: X.append(f'based in {cc0} (not a native-English country)')
     try:   # old-school: views flat or falling for 6+ months
         aged_ = sorted(((_days(v.get('published_raw') or ''), int(v.get('views') or 0)) for v in (long_v or vids)), key=lambda x: x[0])
-        aged_ = [x for x in aged_ if x[0] >= 5]
+        aged_ = [x for x in aged_ if x[0] >= 30]
         if len(aged_) >= 8 and aged_[-1][0] >= 180:
             rec_ = statistics.median(v for _, v in aged_[:5]); old_ = statistics.median(v for _, v in aged_[5:])
-            if old_ and rec_ <= 0.85 * old_: X.append(f'no growth for 6+ months (recent videos at {rec_ / old_:.1f}x their older ones)')
+            if old_ and rec_ <= 0.45 * old_: X.append(f'views falling for 6+ months (recent videos at {rec_ / old_:.1f}x their older ones)')
+            elif old_ and rec_ <= 0.8 * old_: R.append(f'views a bit down lately ({rec_ / old_:.1f}x their older videos)')
     except Exception: pass
-    if vids and len(shorts) > len(vids) * 0.5: X.append('mostly Shorts')
-    if vids and not long_v: X.append('no long-form videos')
+    if vids and len(shorts) > len(vids) * 0.5 and len([v for v in vids if (v.get('duration_seconds') or 0) >= 300 or v.get('was_live')]) < 2: X.append('mostly Shorts')
+    if vids and not [v for v in vids if (v.get('duration_seconds') or 0) >= 300 or v.get('was_live')]: X.append('no long-form videos')
     clipish = sum(1 for v in vids if re.search(r'(?i)\b(compilation|best moments|funniest moments|highlights?|clips?|full (?:movie|match|episode)|reupload|#shorts)\b', v.get('title') or ''))
     if vids and clipish >= max(3, len(vids) * 0.5): X.append('clips/compilation channel (short-form clipping work)')
     # needs help: active long-form uploader, no editor credited
@@ -650,7 +750,7 @@ def analyze(info, vids, mode, rules=None):
     elif sponsors: pay += 8; R.append('has a sponsor')
     elif AFFILIATE_WORDS.search(vdesc): pay += 3
     if mode == 'business' and OWNER_WORDS.search(desc): pay += 6; R.append('runs a business')
-    op, oh = old_signals(desc + ' ' + vdesc)
+    op, oh = old_signals(desc + ' ' + vdesc, title + ' ' + desc + ' ' + ' '.join(v.get('title', '') for v in vids[:15]))
     if op == -999: X.append('guru/get-rich content (excluded)')
     elif op: pay += op; R.append('money signals: ' + ', '.join(dict.fromkeys(oh[:4])))
     if ed_n: pay += 10
@@ -699,8 +799,9 @@ def analyze(info, vids, mode, rules=None):
     if mode == 'growing' and gx < 1.6: X.append('not growing right now')
     if rules and rules.get('creator'):
         # creators must earn enough to keep an editor: real views + sponsors / paid community / merch / an editor already paid
-        money = sponsors > 0 or bool(ed_n) or any(h in ('Patreon', 'Membership', 'Merch/Shop', 'Sponsorships', 'Course', 'Paid Subscription') for h in oh)
-        if med < int(rules.get('min_views') or 0): X.append(f'under {int(rules["min_views"]):,} views per video')
+        money = sponsors > 0 or bool(ed_n) or bool(site) or bool(PAY_WORDS.search(desc) or PAY_WORDS.search(vdesc)) or bool(AFFILIATE_WORDS.search(vdesc)) or any(h in ('Patreon', 'Membership', 'Merch/Shop', 'Sponsorships', 'Course', 'Paid Subscription') for h in oh)
+        need_v = min(int(rules.get('min_views') or 0), max(3000, int(subs * 0.05)))
+        if med < need_v: X.append(f'under {need_v:,} views per video')
         if rules.get('need_money') and not money: X.append('no sponsors or paid products yet')
         elif money: pass   # money is a gate for creators; sponsors already count in 'can pay'
     tier = 'EXCLUDED' if X else ('HIGH' if score >= 62 else 'MEDIUM' if score >= 42 else 'LOW')
@@ -737,9 +838,11 @@ def fit_niche(niche, mode, info, vids):
     return best if score(best) >= 3 and score(best) >= mine + 2 else niche
 
 def lead_from(info, vids, a, mode, niche, query):
-    L = ls()
-    try: niche = fit_niche(niche, mode, info, vids)
-    except Exception: pass
+    L = ls(); search_niche = niche; ncf, nwhy = None, ''
+    try:
+        import sr_category as K
+        niche, ncf, nwhy = K.classify(info.get('title') or '', info.get('description') or '', [v.get('title') or '' for v in vids[:15]], [], search_niche, query)
+    except Exception: niche = search_niche
     text = (info.get('description') or '') + '\n' + '\n'.join((v.get('description') or '') for v in vids[:10])
     email = None; contacts = ''
     try: email = L.extract_email(text)
@@ -755,7 +858,7 @@ def lead_from(info, vids, a, mode, niche, query):
     cu = info.get('custom_url') or ''
     url = f"https://www.youtube.com/{cu}" if cu and cu.startswith('@') else f"https://www.youtube.com/channel/{info.get('channel_id')}"
     return {'id': info.get('channel_id'), 'channel_id': info.get('channel_id'), 'title': info.get('title'), 'url': url, 'handle': cu,
-            'photo': info.get('photo', ''), 'country': info.get('country'), 'mode': mode, 'niche': niche, 'query': query,
+            'photo': info.get('photo', ''), 'country': info.get('country'), 'mode': mode, 'niche': niche, 'search_niche': search_niche, 'niche_conf': ncf, 'niche_why': nwhy, 'query': query,
             'subs': a['subs'], 'median_views': a['median_views'], 'score': a['score'], 'tier': a['tier'], 'reasons': a['reasons'],
             'growth_x': a['growth_x'], 'signals': a.get('signals') or [], 'website': a['website'], 'email': email or '', 'email_hidden_check': not email,
             'latest_video': {k: lv.get(k) for k in ('video_id', 'title', 'url', 'thumbnail', 'published', 'views', 'duration')} if lv else {},
@@ -806,13 +909,15 @@ def rescore_leads(fetch=True, progress=None, pause=lambda: False):
             vids = L.load_cached_videos(cid, 15)
             if vids is None and fetch: vids = run.videos(cid, 15)
             if not info or not vids: return
-            cr = Run.creator(l.get('mode'), l.get('niche'))
+            cr = Run.creator(l.get('mode'), l.get('search_niche') or l.get('niche'))
             a = analyze(info, vids, l.get('mode', 'business'), {'creator': cr, 'min_views': S.get('cr_min_views', 0), 'need_money': S.get('cr_need_money', True)} if cr else None)
             tier = a['tier'] if a['tier'] in ('HIGH', 'MEDIUM') else 'LOW'
-            try: nn = fit_niche(l.get('niche'), l.get('mode', 'business'), info, vids)
-            except Exception: nn = l.get('niche')
-            u = dict(niche=nn, score=min(a['score'], 30) if a['excluded'] else a['score'], tier=tier,   # outside your filters: sinks to the bottom growth_x=a['growth_x'], signals=a.get('signals') or [], median_views=a['median_views'], subs=a['subs'] or l.get('subs'),
+            try: nu = relabel(l, None, [v.get('title') or '' for v in vids])
+            except Exception: nu = {}
+            u = dict(score=min(a['score'], 30) if a['excluded'] else a['score'], tier=tier, growth_x=a['growth_x'],   # outside your filters: sinks to the bottom
+                      signals=a.get('signals') or [], median_views=a['median_views'], subs=a['subs'] or l.get('subs'),
                      reasons=a['reasons'] + (['now outside your filters: ' + '; '.join(a['excluded'])] if a['excluded'] else []))
+            u.update(nu)
             em = l.get('email') or ''
             if em and not clean_email(em): u['email'] = ''          # platform / sponsor / placeholder address
             elif em: u['email'] = clean_email(em)
@@ -928,6 +1033,24 @@ def sheet_selftest(leads):
     return out
 
 USED_FILE = os.path.join(DATA, 'used_queries.json')
+VAR_FILE = os.path.join(DATA, 'query_variants.json')
+# (sort order, region, older window): run 1 = the usual search, later runs look elsewhere
+VARIANTS = [('relevance', None, False), ('date', 'US', False), ('viewCount', 'GB', False), ('relevance', 'CA', False),
+            ('relevance', None, True), ('date', 'AU', False), ('viewCount', 'US', True), ('relevance', 'GB', True)]
+_VAR_LK = threading.Lock()
+# keep going until the quota runs out: when every search has been run, run them all again a different way
+REFILL = [(o, r, w) for w in (0, 1, 2, 3, 4, 5) for r in (None, 'US', 'GB', 'CA', 'AU', 'NZ', 'IE') for o in ('relevance', 'date', 'viewCount', 'rating')]
+def next_variants(qs):
+    """picks the next variant for each search and remembers it (so the next run looks somewhere new again)"""
+    with _VAR_LK:
+        try: d = json.load(open(VAR_FILE, encoding='utf-8'))
+        except Exception: d = {}
+        out = {}
+        for q in qs:
+            k = q.lower(); n = int(d.get(k, 0)); out[k] = n % len(VARIANTS); d[k] = n + 1
+        try: json.dump(d, open(VAR_FILE, 'w', encoding='utf-8'))
+        except Exception: pass
+        return out
 def plan_queries(niches, custom=None, budget=12):
     """custom first, then round-robin across niches, preferring searches you haven't run lately (so every run finds new people)"""
     try: used = json.load(open(USED_FILE, encoding='utf-8'))
@@ -952,8 +1075,21 @@ def plan_queries(niches, custom=None, budget=12):
 
 class Run:
     def __init__(self, on_event=None):
+        self.skips = {}; self._sk_lock = threading.Lock()
         self.stop = False; self.quota_out = False; self.sheet_ids = set(); self.sheet_handles = set(); self._handles = {}; self.ev = on_event or (lambda kind, data: None)
     def log(self, m): self.ev('log', m)
+    def skip(self, why):
+        k = re.sub(r'\s*\((?!excluded\))[^)]*\)', '', str(why)).strip()
+        k = re.sub(r'based in [A-Z]{2}\b', 'based in a non-English country', k); k = re.sub(r'not English \(.*', 'not English', k)
+        k = re.sub(r'[\d,]+', 'N', k) if k.startswith('under ') else k
+        with self._sk_lock: self.skips[k] = self.skips.get(k, 0) + 1
+    def skip_report(self, extra=None):
+        top = sorted(self.skips.items(), key=lambda x: -x[1])
+        try:
+            d = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs'); os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, 'find.log'), 'a', encoding='utf-8') as f: f.write(json.dumps(dict(extra or {}, t=_now().isoformat()[:19], skips=dict(top))) + '\n')
+        except Exception: pass
+        return [{'why': k, 'n': n} for k, n in top[:8]]
 
     def find(self, mode, niches, custom_queries=None, settings=None):
         """searches -> cheap subscriber prefilter -> full checks, all in parallel.
@@ -985,6 +1121,9 @@ class Run:
                 self.log(f'skipping {len(self.sheet_ids) + len(self.sheet_handles)} channels already in your sheet')
             except Exception as e: self.log(f'could not read your sheet for duplicates: {e}')
         claimed = set(existing) | set(processed) | self.sheet_ids; used_q = {q.lower() for _, q in queries}
+        try: self._var = next_variants([q for _, q in queries])
+        except Exception: self._var = {}
+        self._days = int(S['days_recent'])
         self.log(f'{len(queries)} searches planned' + (' then keep going until you stop' if keep else ''))
         from concurrent.futures import ThreadPoolExecutor, as_completed, wait
         sp, cp, ep = ThreadPoolExecutor(max_workers=16), ThreadPoolExecutor(max_workers=48), ThreadPoolExecutor(max_workers=6)   # network-bound: more at once = faster
@@ -1000,6 +1139,7 @@ class Run:
             if buf: add_leads(list(buf)); buf.clear(); sheet_mark()
             buf_t[0] = time.time()
         def on_lead(f, q=None):
+            if f.cancelled(): return   # you pressed Stop before this channel was checked
             lead = f.result()
             with lock:
                 B.checked(q, lead)
@@ -1010,29 +1150,43 @@ class Run:
                 buf.append(lead)
                 if len(buf) >= 15 or time.time() - buf_t[0] > 3: flush_buf()
             if not lead.get('email') and (lead.get('website') or 'linktr' in (lead.get('about') or '')): ep.submit(enrich_bg, lead)
-        def do_search(niche, q, tok, dur, page):
+        def do_search(niche, q, tok, dur, page, var=None):
             """one search + its subscriber prefilter, all inside the worker (so searches never queue behind each other)"""
-            if self.stop or self.quota_out: return niche, q, [], [], None, dur, page
+            if self.stop or self.quota_out: return niche, q, [], [], None, dur, page, var
             B.ran(q)
             with _SPACE_LK:   # at most ~1 search a second (6,000 units/min): Google's per-minute limit never trips
                 w = _SPACE_T[0] + _GAP[0] - time.time()
                 if w > 0: time.sleep(w)
                 _SPACE_T[0] = time.time()
-            cids, nxt = self._search(q, after, m_of(niche), 50, dur, tok); _search_ok()
+            cids, nxt = self._search(q, after, m_of(niche), 50, dur, tok, var); _search_ok()
             with lock: new = [c for c in dict.fromkeys(cids) if c not in claimed]; claimed.update(new)
             new = self._prefilter(new, self.creator(m_of(niche), niche), S) if new else []
-            return niche, q, cids, new, nxt, dur, page
+            return niche, q, cids, new, nxt, dur, page, var
         # creators often post 20+ min videos: alternate medium (4-20 min) and long (20+ min) searches
         from collections import deque
         from concurrent.futures import FIRST_COMPLETED
         queue = deque((n, q, None, 'long' if (n in CREATOR_NICHES and n not in BUSINESS_NICHES and i % 2) else 'medium', 1) for i, (n, q) in enumerate(queries))
         pending = set(); self.quota_out = False; mined_at = [0]; dry_new = [0]; last_quota = [time.time()]; deep = [1]
+        pool = list(dict.fromkeys(queries)); rnd = [0]; rnd_new = [0]; dry_rounds = [0]
+        for n_ in niches:   # every search of the niches you picked, not just this run's planned ones
+            for q_ in ALL_NICHES.get(n_, []):
+                if (n_, q_) not in pool: pool.append((n_, q_))
+        def refill():
+            """out of searches: run the whole pool again a new way (sort order, country, an older date window). Never runs dry."""
+            dry_rounds[0] = dry_rounds[0] + 1 if not rnd_new[0] else 0; rnd_new[0] = 0
+            if dry_rounds[0] >= len(REFILL): return 0   # every way tried, nothing new anywhere
+            rnd[0] += 1; v = REFILL[(rnd[0] + int(time.time() // 86400)) % len(REFILL)]
+            with lock: extra = [(n_, q_) for n_, q_ in pool]
+            queue.extend((n_, q_, None, 'long' if (n_ in CREATOR_NICHES and n_ not in BUSINESS_NICHES and i % 2) else 'medium', 1, v) for i, (n_, q_) in enumerate(extra))
+            self.log(f'round {rnd[0] + 1}: running all {len(extra)} searches again ({v[0]} order' + (f', {v[1]}' if v[1] else '') + (f', videos from {v[2]} windows back' if v[2] else '') + ')')
+            return len(extra)
         def top_up():   # keep every search slot busy: no waiting for a whole "round" to finish
             while queue and len(pending) < 16 and not self.stop and not self.quota_out:
                 pending.add(sp.submit(do_search, *queue.popleft()))
         def mine():   # new searches from the best leads found so far (no pause: searches keep running meanwhile)
             with lock: fresh = found[mined_at[0]:]; mined_at[0] = len(found)
             got = self._mine(fresh, used_q)
+            with lock: pool.extend((n_, q_) for n_, q_, *_ in got if (n_, q_) not in pool)
             for n_, q_, *_ in got: B.learn(q_, n_, 'your best new leads')
             if got: self.log(f'{len(got)} new searches from your best new leads'); B.save()
             queue.extend((n_, q_, None, d_, 1) for n_, q_, _, d_ in got)
@@ -1041,26 +1195,28 @@ class Run:
         while not self.stop:
             if not pending:
                 if not keep: break
-                wait(cfuts); mine()   # out of searches: learn from the last checks before deciding to stop
-                if not queue: self.log('no new searches left, stopping'); break
+                wait(cfuts); mine()   # out of searches: learn from the last checks, then go again a new way
+                if not queue and not refill(): self.log('every search has been run every way and nothing new turns up, stopping'); break
                 top_up(); continue
             done, _ = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
             for f in done:
                 pending.discard(f)
-                niche, q, cids, new, nxt, dur, page = f.result(); cnt['searches'] += 1; deep[0] = max(deep[0], page)
+                niche, q, cids, new, nxt, dur, page, var = f.result(); cnt['searches'] += 1; deep[0] = max(deep[0], page); rnd_new[0] += len(new)
                 self.log(f'"{q}"' + (f' (page {page})' if page > 1 else '') + f': {len(cids)} channels, {len(new)} worth checking')
                 self.ev('progress', {'i': cnt['searches'], 'n': len(queries) if not keep else 0, 'q': q, 'done': cnt['searches'] if not keep else 0, 'total': len(queries) + 1, 'round': deep[0]})
                 for c in new:
                     fu = cp.submit(self._safe_check, c, m_of(niche), niche, q, S); fu.add_done_callback(lambda f, q=q: on_lead(f, q)); cfuts.append(fu)
                 dry_new[0] = 0 if new else dry_new[0] + 1
-                if keep and nxt and len(cids) >= 20 and len(new) >= 2: queue.append((niche, q, nxt, dur, page + 1))   # next page only if this page still found new people (searches are limited to 10,000/day)
+                if keep and nxt and len(cids) >= 20 and len(new) >= 2: queue.append((niche, q, nxt, dur, page + 1, var))   # next page only if this page still found new people (searches are limited to 10,000/day)
             if self.quota_out: self.log('YouTube quota used up for today, stopping'); break
             if keep:
                 if len(found) - mined_at[0] >= 8: mine()
                 if time.time() - last_quota[0] > 4:   # fast searches burn quota quickly: check often
                     last_quota[0] = time.time(); left = self._quota_left()
                     if left is not None and left < reserve: self.log(f'stopping: only {left:,} quota left today (keeping {reserve:,} spare)'); break
-                if dry_new[0] >= 60: self.log('the last 60 searches found nothing new, stopping'); break
+                if dry_new[0] >= 60:   # this way of searching is used up: skip to the next way instead of stopping
+                    dry_new[0] = 0; queue.clear()
+                    if not refill(): self.log('every search has been run every way and nothing new turns up, stopping'); break
                 with lock:
                     if time.time() - buf_t[0] > 3: flush_buf()
             top_up()
@@ -1073,7 +1229,8 @@ class Run:
         except Exception: pass
         try: low_q = (self._quota_left() or 0) < 1000
         except Exception: low_q = False
-        self.ev('done', {'checked': cnt['checked'], 'found': len(found), 'stopped': self.stop, 'searches': cnt['searches'], 'quota_out': bool(self.quota_out or low_q),
+        skips = self.skip_report({'mode': mode, 'searches': cnt['searches'], 'checked': cnt['checked'], 'found': len(found)})
+        self.ev('done', {'checked': cnt['checked'], 'found': len(found), 'stopped': self.stop, 'searches': cnt['searches'], 'quota_out': bool(self.quota_out or low_q), 'skips': skips,
                          'resets_in_min': ls()._quota_reset_minutes_left() if hasattr(ls(), '_quota_reset_minutes_left') else None})
         return found
 
@@ -1184,7 +1341,7 @@ class Run:
         except Exception: qs = []
         after = (_now() - timedelta(days=int(S['days_recent']))).strftime('%Y-%m-%dT%H:%M:%SZ')
         self.log(f'similar to {info.get("title")}: {len(ids)} featured channels, {len(qs)} searches')
-        mode, niche = seed.get('mode', 'business'), seed.get('niche', 'similar')
+        mode, niche = seed.get('mode', 'business'), seed.get('search_niche') or seed.get('niche', 'similar')
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=8) as ex:   # all topic searches at once
             for i, r in enumerate(ex.map(lambda q: self._search(q, after, mode, 50)[0], qs)):
@@ -1202,12 +1359,26 @@ class Run:
         self.ev('done', {'checked': checked, 'found': len(found), 'stopped': self.stop})
         return found
 
-    def _search(self, q, after, mode, n, dur='medium', page=None):
-        """returns (channel ids, next page token)"""
+    def _search(self, q, after, mode, n, dur='medium', page=None, var=None):
+        """returns (channel ids, next page token). var = (order, region, window): window k = the k-th date window before the usual one"""
         L = ls()
         def req(yt):   # one search costs 100 units whatever maxResults is, so always take 50
+            order, region, older = VARIANTS[getattr(self, '_var', {}).get(q.lower(), 0)]
+            win = 1 if older else 0
+            if var: order, region, win = var
             kw = dict(part='snippet', q=q, type='video', maxResults=50, publishedAfter=after,
-                      order='viewCount' if mode == 'growing' else 'relevance', relevanceLanguage='en', videoDuration=dur)
+                      order='viewCount' if mode == 'growing' else order, relevanceLanguage='en', videoDuration=dur)
+            if region: kw['regionCode'] = region
+            if win and mode != 'growing':
+                try:
+                    a_ = datetime.strptime(after, '%Y-%m-%dT%H:%M:%SZ'); days = getattr(self, '_days', 60)
+                    kw['publishedBefore'] = (a_ - timedelta(days=days * (win - 1))).strftime('%Y-%m-%dT%H:%M:%SZ'); kw['publishedAfter'] = (a_ - timedelta(days=days * win)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                except Exception: pass
+            elif older and mode != 'growing' and False:   # the window before the usual one: same niche, people the recent search never shows
+                try:
+                    a_ = datetime.strptime(after, '%Y-%m-%dT%H:%M:%SZ'); days = getattr(self, '_days', 60)
+                    kw['publishedBefore'] = after; kw['publishedAfter'] = (a_ - timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                except Exception: pass
             if page: kw['pageToken'] = page
             return yt.search().list(**kw).execute()
         try: r = L.execute_with_rotation(req, 100)
@@ -1229,12 +1400,16 @@ class Run:
     def check(self, cid, mode, niche, q, S):
         L = ls(); cr = self.creator(mode, niche)
         info = L.get_channel_info(cid)
-        if not info: return None
+        if not info: self.skip('channel could not be read'); return None
         try: subs = int(info.get('subscriber_count') or 0)
         except Exception: subs = 0
         lo, hi = self.sub_range(S, cr)
-        if subs and not (lo <= subs <= hi): return None
+        if subs and not (lo <= subs <= hi): self.skip('outside your subscriber range'); return None
         vids = self.videos(cid, 15) or []
         a = analyze(info, vids, mode, {'creator': cr, 'min_views': S.get('cr_min_views', 0), 'need_money': S.get('cr_need_money', True)} if cr else None)
-        if a['tier'] in ('EXCLUDED', 'LOW') or (S.get('min_tier') == 'HIGH' and a['tier'] != 'HIGH'): return None
+        if a['tier'] == 'EXCLUDED':
+            for x in a['excluded'][:3]: self.skip(x)
+            return None
+        if a['tier'] == 'LOW': self.skip('weak fit (score under 42)'); return None
+        if S.get('min_tier') == 'HIGH' and a['tier'] != 'HIGH': self.skip('only "Great" leads wanted (Setup)'); return None
         return lead_from(info, vids, a, mode, niche, q)

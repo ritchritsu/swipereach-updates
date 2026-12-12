@@ -48,6 +48,7 @@ def _push_loop():
 
 WHATSNEW = 26   # bump when the What's new panel gets new items: it shows once per bump
 
+_LOOK_LK = threading.Lock(); _LOOK_Q = set()
 class Api:
     def __init__(self): self.run = None
     def state(self):
@@ -292,7 +293,7 @@ class Api:
     def stop(self):
         if self.run: self.run.stop = True
         return True
-    HEAVY = ('transcript', 'video_snips', 'about', 'video_titles', 'transcript_vid', '_sheet', 'fields', 'proof', 'email_hidden_check', 'research')   # research loads when you open the lead
+    HEAVY = ('transcript', 'video_snips', 'about', 'video_titles', 'transcript_vid', '_sheet', 'fields', 'proof', 'email_hidden_check', 'research', 'watch', 'yt_topics')   # research loads when you open the lead
     def leads(self):
         """the list only needs the summary: the big text (transcript, about, video text) stays behind until you open a lead"""
         return [Api._slim(l) for l in C.leads_ro()]
@@ -321,6 +322,7 @@ class Api:
         lead = C.patch(cid, status=status, history=(x.get('history') or []) + [{'t': C._now().isoformat()[:19], 'status': status}])
         lead = dict(lead) if lead else None
         if lead: self._sheet_bg(lead, status=status)
+        if status in ('replied', 'pitched', 'meeting', 'client', 'won'): self._auto_look(cid)
         return True
     def _sheet_bg(self, lead=None, status=None, contact=None):
         SH.AUTO.mark()   # batched two-way sync with the SwipeReach Studio tab a few seconds later
@@ -667,7 +669,7 @@ class Api:
                     try:
                         l = need(cid)
                         if not l or not ready(): continue
-                        if style == 'deep': self._research(cid); l = self._lead(cid) or l
+                        if style in ('deep', 'insight'): self._research(cid); l = self._lead(cid) or l
                         d = X.write_email(l, S.get('capacity', 'OPEN'), '', 'claude', style or 'best')
                         if d.get('engine') not in ('claude', 'api'): continue
                         now = self._lead(cid) or {}
@@ -691,14 +693,14 @@ class Api:
         if not l: return {'error': 'lead not found'}
         try:
             rerr = ''
-            if style == 'deep' and engine != 'template':
+            if style in ('deep', 'insight') and engine != 'template':
                 try: self._research(cid); l = self._lead(cid) or l
                 except Exception as e: style = 'best'; rerr = 'Research failed (' + str(e)[:120] + '), so this is a best-of-both email'; log.warning('research failed: %s', e)
             d = X.write_email(l, C.load_settings().get('capacity', 'OPEN'), extra or '', engine or 'auto', style or 'ask')
             if d.get('engine') == 'template' and not d.get('from_research') and engine != 'template' and C.load_settings().get('fallback_research', True) is not False:
                 try:
                     self._research(cid); l = self._lead(cid) or l
-                    d2 = X.write_email(l, C.load_settings().get('capacity', 'OPEN'), extra or '', 'template', 'deep')
+                    d2 = X.write_email(l, C.load_settings().get('capacity', 'OPEN'), extra or '', 'template', 'insight' if style == 'insight' else 'deep')
                     if d2.get('from_research'): d2['warning'] = d.get('warning', ''); d = d2
                 except Exception as e: log.warning('fallback research failed: %s', e); d['warning'] = (d.get('warning', '') + '; research without AI also failed: ' + str(e)[:120]).strip('; ')
             if rerr: d['warning'] = (rerr + '; ' + d.get('warning', '')).strip('; ')
@@ -828,7 +830,7 @@ class Api:
                         if n >= 5 and C._now() - ti['last_t'] >= _d(2):
                             self._save(l['channel_id'], status='no_answer'); self._sheet_bg(l, status='no_answer'); continue
                         if n < 5 and C._now() - ti['last_t'] >= _d(X.STAGE_BC[n], True):
-                            X.followup_draft(l, 0, X.bc_text(l['status'], n, l.get('first_name') if n in (0, 2, 3) else ''))
+                            did = X.followup_draft(l, 0, X.bc_text(l['status'], n, l.get('first_name') if n in (0, 2, 3) else '')); self._time_fu(l, did, o)
                             o.setdefault(key, []).append(C._now().isoformat()); self._save(l['channel_id'], outreach=o); out['followups'] += 1
                     continue
                 ti = X.thread_info(l); has_draft = ti['has_draft']
@@ -839,6 +841,17 @@ class Api:
                     try: rs = BO.their_last_reply(l); rk = BO.kind_of(rs) if rs else ''
                     except Exception as e: log.warning('reply read: %s', e)
                     self._save(l['channel_id'], status='replied', reply_kind=rk, reply_snip=(rs or '')[:240]); out['replied'] += 1
+                    BO.unschedule(l['channel_id'])   # they answered: a follow-up that was timed to send must not go out
+                    if rk != 'no': self._auto_look(l['channel_id'])
+                    if C.load_settings().get('reply_autodraft', True) and rs and rk != 'no':
+                        def _auto(cid=l['channel_id']):
+                            try:
+                                lead = self._lead(cid) or {}
+                                if lead.get('reply_drafted'): return
+                                r = BO.reply_draft(lead)
+                                if r.get('draft_id'): self._save(cid, reply_drafted=True, reply_engine=r.get('engine', '')); push('synced', {'reply_drafted': 1})
+                            except Exception as e: log.warning('auto reply draft: %s', e)
+                        threading.Thread(target=_auto, daemon=True).start()
                     msg = {'sure': (f"{l.get('title')} said sure!", 'Make their 15-20 second edit now: a fast answer wins. SwipeReach > Follow-ups has your reply ready.'),
                            'price': (f"{l.get('title')} asked about price", 'Offer the free 15-20 second edit first. SwipeReach > Follow-ups has a reply ready.'),
                            'no': (f"{l.get('title')} replied (not now)", 'Thank them in one line. SwipeReach > Follow-ups.')}.get(rk, (f"{l.get('title')} replied!", 'Open SwipeReach > Follow-ups to answer them fast.'))
@@ -869,7 +882,7 @@ class Api:
                     continue
                 due = _d(X.STAGE_A[nf], True)
                 if since >= due or force:
-                    X.followup_draft(l, nf); out['followups'] += 1; o['fu_ready'] = nf; self._save(l['channel_id'], outreach=o)
+                    did = X.followup_draft(l, nf); out['followups'] += 1; o['fu_ready'] = nf; self._time_fu(l, did, o); self._save(l['channel_id'], outreach=o)
                 else:
                     h = (due - since).total_seconds() / 3600
                     why(l, f"follow-up {nf + 1} is due in {h:.0f}h (timed from when Gmail actually sent your last email)" if h >= 1 else f"follow-up {nf + 1} is due in {max(1, h * 60):.0f} min")
@@ -898,6 +911,47 @@ class Api:
             if r['followups']: self.open_drafts(auto=True)
             return r
         finally: Api._sync_lock.release()
+    def _time_fu(self, l, did, o):
+        """setting fu_autosend: the follow-up draft sends itself at 9-10 AM the creator's time on a weekday (when people read email)"""
+        if not did or not C.load_settings().get('fu_autosend'): o.pop('fu_at', None); return
+        at = BO.their_morning(l); BO.schedule(l['channel_id'], did, at); o['fu_at'] = at.isoformat()
+    def set_auto_lookalikes(self, on):
+        S = C.load_settings(); S['auto_lookalikes'] = bool(on); C.save_settings(S); return True
+    def categories(self):
+        import sr_category as K
+        return K.LABELS
+    def set_niche(self, cid, niche):
+        """you know better: your category sticks (re-checks never change it again)"""
+        n = (niche or '').strip()[:60]
+        if not n: return False
+        l = self._lead(cid) or {}
+        C.patch(cid, niche=n, niche_lock=True, niche_why='you set it', proof=C.proof_for(n, l.get('mode', 'business'))); return True
+    def _auto_look(self, cid):
+        """someone replied or became a client: people like them are worth emailing. Finds lookalikes in the background
+        (their featured channels + creators commenting on their videos, about 1-3 quota units). Max 6 a day."""
+        S = C.load_settings()
+        if not S.get('auto_lookalikes', True) or cid in set(S.get('lookalike_done') or []) or cid in _LOOK_Q: return
+        today = time.strftime('%Y-%m-%d'); n = int(S.get('auto_look_n') or 0) if S.get('auto_look_day') == today else 0
+        if n >= 6: return
+        S['auto_look_day'] = today; S['auto_look_n'] = n + 1; C.save_settings(S); _LOOK_Q.add(cid)
+        def go():
+            try:
+                for _ in range(240):   # a search you're running goes first (waits up to 2 h)
+                    if not self.run: break
+                    time.sleep(30)
+                lead = self._lead(cid)
+                if not lead: return
+                with _LOOK_LK:
+                    C.ls(); found = BO.lookalikes(C.Run(lambda *a, **k: None), seeds=[lead])
+                if found:
+                    push('notice', f"{len(found)} new lead{'s' if len(found) > 1 else ''} like {lead.get('title')} (they replied, so channels like theirs are worth emailing)"); push('rescored', len(found))
+            except Exception as e: log.warning('auto lookalikes: %s', e)
+            finally: _LOOK_Q.discard(cid)
+        threading.Thread(target=go, daemon=True).start()
+    def set_fu_autosend(self, on):
+        S = C.load_settings(); S['fu_autosend'] = bool(on); C.save_settings(S); return True
+    def set_reply_autodraft(self, on):
+        S = C.load_settings(); S['reply_autodraft'] = bool(on); C.save_settings(S); return True
     def set_fu_test(self, on):
         S = C.load_settings(); S['fu_test'] = bool(on); C.save_settings(S); return True
     def triage(self, text, engine):
@@ -967,6 +1021,36 @@ def _preload():   # load the YouTube engine at startup so the first search start
             n = C.rescore_leads(fetch=False, progress=lambda d, t: push('log', f're-checked {d}/{t} leads') if not API.run else None, pause=lambda: bool(API.run)); C.save_settings(S)   # new rules only need the saved data: no YouTube calls
             push('notice', f'Re-checked your leads: {n} changed fit. Emails, websites and names cleaned up too.'); push('rescored', n)
     except Exception as e: log.warning('preload: %s', e)
+    def cats():   # categories: once from each channel's own videos (backup first), then Claude double-checks every lead in the background
+        time.sleep(20)
+        try:   # topics you skip (cars / motorcycles): uncontacted ones move to Skipped, nothing deleted
+            if not C.load_settings().get('hide_cars_v1') and C.leads_ro():
+                n = C.hide_avoided(); S3 = C.load_settings(); S3['hide_cars_v1'] = time.strftime('%Y-%m-%d'); C.save_settings(S3)
+                if n: push('notice', f'Moved {n} car / motorcycle leads to Skipped (not deleted).'); push('rescored', n)
+        except Exception as e: log.warning('hide cars: %s', e)
+        try:
+            if not C.load_settings().get('cats_v2') and C.leads_ro():
+                for _ in range(120):
+                    if not (API and API.run): break
+                    time.sleep(15)
+                r = C.fix_categories(fetch=True)
+                S2 = C.load_settings(); S2['cats_v2'] = time.strftime('%Y-%m-%d'); C.save_settings(S2)
+                if r['checked']:
+                    push('notice', f"Fixed lead categories from each channel's own videos ({r['changed']} of {r['checked']} changed, old list backed up). Claude now double-checks them in the background."); push('rescored', r['changed'])
+        except Exception as e: log.warning('categories: %s', e)
+        done = 0
+        while True:
+            try:
+                if API and API.run: time.sleep(60); continue
+                if not C.load_settings().get('ai_categories', True): time.sleep(3600); continue
+                k = C.ai_categorize(40)
+                if k:
+                    done += k; push('rescored', k); time.sleep(3); continue
+                if done: push('notice', f'Claude checked the categories of {done} leads.'); done = 0
+                time.sleep(600)
+            except Exception as e:
+                log.warning('ai categories: %s', e); time.sleep(3600)
+    threading.Thread(target=cats, daemon=True).start()
     # check Gmail by itself every minute while the app is open: you just press Send in Gmail and the app notices
     time.sleep(6)   # let the window finish loading
     def boosters():   # once at startup, in the background: no waiting, no YouTube quota except the monthly re-check
@@ -991,6 +1075,14 @@ def _preload():   # load the YouTube engine at startup so the first search start
     def fresh_loop():   # every 3 h: which of today's best leads just uploaded (their RSS feed, no quota), so they come first
         time.sleep(25)
         while True:
+            try:   # once a day: leads that just started growing fast or posting more (1 quota unit per 50 channels)
+                S = C.load_settings(); today = time.strftime('%Y-%m-%d')
+                if S.get('fresh_watch', True) and S.get('watch_day') != today and C.leads_ro() and not (API and API.run):
+                    S['watch_day'] = today; C.save_settings(S); r = BO.fresh_watch(); f = r['flagged']
+                    if f:
+                        push('notice', f"{len(f)} lead{'s' if len(f) > 1 else ''} just started growing or posting more: Leads > Filters > Waking up"); push('rescored', len(f))
+                        BO.notify('Leads waking up', ', '.join(x['title'] or '' for x in f[:3]) + (f' and {len(f) - 3} more' if len(f) > 3 else '') + ': a good moment to email them.')
+            except Exception as e: log.warning('fresh watch: %s', e)
             try: BO.today(wait=True)
             except Exception: pass
             time.sleep(3 * 3600)
