@@ -161,7 +161,10 @@ def sync(pull=True):
                     if st and st != 'removed' and st != last.get('status') and st != l.get('status') and last:
                         l['status'] = st; l.setdefault('history', []).append({'t': C._now().isoformat()[:19], 'status': st, 'via': 'sheet'}); out['pulled'] += 1
                     em = str(r[I['Email']]).strip()
-                    if em != (last.get('email') or '') and em != (l.get('email') or '') and last and (not em or '@' in em): l['email'] = em; out['pulled'] += 1
+                    if em != (last.get('email') or '') and em != (l.get('email') or '') and last and (not em or '@' in em):
+                        old = (l.get('email') or '').lower(); l['email'] = em; l['email_check'] = None; out['pulled'] += 1
+                        if em and l.get('status') == 'bounced' and em.lower() not in (l.get('bounced_to') or [old]):   # a new address after a bounce, typed in the sheet: same as typing it in the app
+                            l.update(status='new', outreach=None, bounced_to=l.get('bounced_to') or [old]); l.setdefault('history', []).append({'t': C._now().isoformat()[:19], 'status': 'new', 'via': 'new address'})
                     fn = str(r[I['First name']]).strip()
                     if fn != (last.get('first') or '') and fn != (l.get('first_name') or '') and last: l['first_name'] = fn; out['pulled'] += 1
                     nt = str(r[I['Notes']]).strip()

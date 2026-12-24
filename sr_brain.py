@@ -39,7 +39,7 @@ def save():
         b = _load(); tmp = _file() + '.tmp'
         try:
             with open(tmp, 'w', encoding='utf-8') as f: json.dump(b, f)
-            os.replace(tmp, _file())
+            import sr_core as C; C.swap(tmp, _file())
         except Exception: pass
 
 
@@ -49,7 +49,7 @@ def _st(q):
 
 
 def ran(q):
-    with _LK: x = _st(q); x['runs'] += 1; x['last'] = time.strftime('%Y-%m-%d')
+    with _LK: x = _st(q); x['runs'] += 1; x['dry'] = x.get('dry', 0) + 1; x['last'] = time.strftime('%Y-%m-%d')
 
 
 def checked(q, lead):
@@ -58,7 +58,7 @@ def checked(q, lead):
     with _LK:
         x = _st(q); x['checked'] += 1
         if lead:
-            x['kept'] += 1
+            x['kept'] += 1; x['dry'] = 0
             if lead.get('tier') == 'HIGH': x['high'] += 1
 
 
@@ -68,6 +68,22 @@ def value(q):
     if not x or not x.get('checked'): return 0.0
     if x['runs'] >= 2 and x['kept'] == 0 and x['checked'] >= 15: return -1.0
     return (x['high'] * 3 + x['kept'] + x.get('won', 0) * 10) / (x['checked'] + 5)
+
+
+NEW = 0.55   # what an average search that ran once has brought in (from 5,000 of them)
+def rank(q):
+    """what one more run of this search is likely to bring in (a great lead counts 3, a kept one 1, a reply 10).
+    New searches start in the middle, and one that has gone quiet sinks with every run that finds nobody."""
+    x = _load()['stats'].get(q.lower().strip()) or {}
+    new = NEW * 2 if is_trend(q) else NEW
+    r = (x.get('high', 0) * 3 + x.get('kept', 0) + x.get('won', 0) * 10 + new * 3) / (x.get('runs', 0) + 3)
+    return r * 0.9 ** min(x.get('dry', 0), 30)
+
+
+def weak(q):
+    """has had a fair go and hardly finds anyone"""
+    x = _load()['stats'].get(q.lower().strip()) or {}
+    return value(q) < 0 or (x.get('runs', 0) >= 8 and not x.get('won') and rank(q) < 0.15)
 
 
 def _ok(q):
@@ -87,7 +103,7 @@ def learn(q, niche, src):
         if q in L or q in {x.lower() for x in C.ALL_NICHES.get(niche, [])}: return False
         L[q] = {'n': niche, 'from': src[:80], 'added': time.strftime('%Y-%m-%d')}
         if len(L) > 3000:   # keep the best 3000 (by proven value, then newest)
-            for k in sorted(L, key=lambda k: (value(k), L[k]['added']))[:len(L) - 3000]: L.pop(k, None)
+            for k in sorted(L, key=lambda k: (rank(k), L[k]['added']))[:len(L) - 3000]: L.pop(k, None)
         return True
 
 

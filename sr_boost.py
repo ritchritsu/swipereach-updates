@@ -32,7 +32,7 @@ BIO = re.compile(r"https?://(?:www\.)?(?:linktr\.ee|beacons\.ai|stan\.store|bio\
                  r"msha\.ke|solo\.to|taplink\.cc|komi\.io|snipfeed\.co|allmylinks\.com|bento\.me|linkpop\.com|tap\.bio|linkr\.bio|biolinky\.co|lynx\.bio|"
                  r"withkoji\.com|koji\.to|direct\.me|contactinbio\.com|milkshake\.app|later\.com/linkinbio)/?[\w.\-/@]*", re.I)
 URL = re.compile(r"https?://[^\s<>()\"']+", re.I)
-SOCIAL = re.compile(r"(?i)(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|twitter\.com|x\.com|facebook\.com|threads\.net|discord|twitch\.tv|"
+SOCIAL = re.compile(r"(?i)(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|twitter\.com|(?<![\w-])x\.com|facebook\.com|threads\.net|discord|twitch\.tv|"
                     r"patreon\.com|spotify|apple\.com|amazon\.|amzn|bit\.ly|geni\.us|ko-fi|paypal|linkedin|pinterest|snapchat|reddit|t\.me|wa\.me)")
 
 
@@ -69,8 +69,8 @@ def find_email(lead, deep=True):
     """(email, where) or ('', '')"""
     text = ' '.join(str(lead.get(k) or '') for k in ('about', 'video_snips', 'contacts'))
     text += ' ' + str((lead.get('latest_video') or {}).get('description') or '')
-    e = _best(emails_in(text), lead)
-    if e: return e, 'their YouTube text'
+    e = C.best_email(deobfuscate(' '.join(str(lead.get(k) or '') for k in ('about', 'contacts'))), [deobfuscate(str(lead.get('video_snips') or '')), deobfuscate(str((lead.get('latest_video') or {}).get('description') or ''))], lead.get('title') or '', lead.get('website') or '')
+    if e and emails_in(e): return e, 'their YouTube text'
     if not deep: return '', ''
     tried = set()
     for u in list(dict.fromkeys(m.group(0).rstrip('.,)') for m in BIO.finditer(text)))[:3]:   # link-in-bio pages
@@ -94,7 +94,7 @@ def find_email(lead, deep=True):
         try:   # deobfuscated contact page text the plain search misses
             base = re.match(r'https?://[^/]+', lead['website']).group(0)
             for p in ('/contact', '/about', ''):
-                e = _best(emails_in(_get(base + p)), lead)
+                e = _best([x for x in emails_in(_get(base + p)) if C.on_site(x, base.split('//')[1])], lead)
                 if e: return e, 'their website'
         except Exception: pass
     return '', ''
@@ -153,7 +153,8 @@ def _apply(got):
 BIG = {'gmail.com', 'googlemail.com', 'outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'yahoo.com', 'icloud.com', 'me.com', 'mac.com', 'aol.com',
        'proton.me', 'protonmail.com', 'gmx.com', 'gmx.de', 'zoho.com', 'yandex.com', 'mail.com', 'hotmail.co.uk', 'yahoo.co.uk', 'outlook.co.uk', 'fastmail.com'}
 TYPO = {'gmial.com': 'gmail.com', 'gamil.com': 'gmail.com', 'gmai.com': 'gmail.com', 'gmail.co': 'gmail.com', 'gmail.con': 'gmail.com', 'gnail.com': 'gmail.com',
-        'hotmial.com': 'hotmail.com', 'hotmail.co': 'hotmail.com', 'yahooo.com': 'yahoo.com', 'yaho.com': 'yahoo.com', 'outlok.com': 'outlook.com', 'iclod.com': 'icloud.com'}
+        'hotmial.com': 'hotmail.com', 'hotmail.co': 'hotmail.com', 'yahooo.com': 'yahoo.com', 'yaho.com': 'yahoo.com', 'gmal.com': 'gmail.com', 'gmil.com': 'gmail.com', 'gmaill.com': 'gmail.com', 'gmaik.com': 'gmail.com', 'gmail.cm': 'gmail.com', 'gmail.om': 'gmail.com', 'gmail.comm': 'gmail.com', 'gmail.net': 'gmail.com', 'gmail.org': 'gmail.com',
+        'hotmai.com': 'hotmail.com', 'hotmail.con': 'hotmail.com', 'yahoo.con': 'yahoo.com', 'outlook.con': 'outlook.com', 'outlook.co': 'outlook.com', 'icloud.con': 'icloud.com', 'icloud.co': 'icloud.com', 'outlok.com': 'outlook.com', 'iclod.com': 'icloud.com'}
 DISPOSABLE = re.compile(r'(?i)@(mailinator|guerrillamail|10minutemail|tempmail|temp-mail|yopmail|trashmail|sharklasers|getnada|dispostable)\.')
 _MX = {}
 
@@ -201,6 +202,13 @@ def is_agency(e):
     return d in agency_domains() or (d not in FREE and bool(AGENCY_WORDS.search(d)) and not AGENCY_WORDS.search(u))
 
 
+def check_lead(l):
+    """check_email, but an address that already bounced for this lead stays bad (its domain alone looks fine)"""
+    e = (l.get('email') or '').strip()
+    if e.lower() in (l.get('bounced_to') or []): return {'ok': False, 'why': 'your email to this address came back, try another one', 'email': e}
+    return check_email(e)
+
+
 def check_email(e):
     r = _check_email(e); r['email'] = (e or '').strip()
     if r.get('ok') is not False and is_agency(e): r['agency'] = True; r['why'] = 'a management agency address (brand deals): it may not reach the creator'
@@ -227,7 +235,7 @@ def check_all(progress=lambda d: None):
     todo = [l for l in C.leads_ro() if l.get('email') and not (l.get('email_check') or {}).get('ok') is True and l.get('status', 'new') in ('new', 'drafted')]
     res = {}
     with ThreadPoolExecutor(max_workers=10) as ex:
-        for l, r in zip(todo, ex.map(lambda l: check_email(l['email']), todo)): res[l['channel_id']] = r
+        for l, r in zip(todo, ex.map(check_lead, todo)): res[l['channel_id']] = r
     def f(L):
         for x in L:
             if x['channel_id'] in res: x['email_check'] = res[x['channel_id']]
@@ -241,11 +249,12 @@ def check_all(progress=lambda d: None):
 WARMUP = [0, 5, 10, 15, 20, 25]   # per day, by week (week 1 = normal emails only)
 
 
-def sent_today():
+def sent_today(first=False):
+    """every cold email that left today (what the warm-up counts). first=True: only first emails, what the daily goal counts"""
     t = _today(); n = 0
     for l in C.leads_ro():
         o = l.get('outreach') or {}
-        for s in [o.get('sent_at')] + list(o.get('followups') or []):
+        for s in [o.get('sent_at')] + ([] if first else list(o.get('followups') or [])):
             d = _dt(s)
             if d and d.astimezone().date() == t: n += 1
         d = _dt(o.get('draft_at'))
@@ -281,7 +290,7 @@ def signals(info, vids):
     """('editor_left', why) / ('slowing', why) / ('pays_editor', why) from their recent videos"""
     out = []
     try:
-        ed = C.ls().editor_credits
+        ed = lambda v: C.editor_credits(v, (info or {}).get('title') or '')
         if len(vids) >= 8:
             new_n, _ = ed(vids[:4]); old_n, who = ed(vids[4:])
             if old_n >= 2 and new_n == 0: out.append(('editor_left', 'credited an editor (' + ', '.join(who[:2]) + ') before, not in the latest videos: may need a new editor'))
@@ -294,9 +303,8 @@ def signals(info, vids):
         if len(ds) >= 6:
             gaps = [(ds[i] - ds[i + 1]).days for i in range(len(ds) - 1)]
             usual = sorted(gaps[2:])[len(gaps[2:]) // 2] or 1
-            now_gap = max((datetime.now(timezone.utc) - ds[0]).days, gaps[0], gaps[1])
-            if usual <= 14 and now_gap >= max(2.2 * usual, usual + 6) and now_gap <= 75:
-                out.append(('slowing', f'used to upload every ~{usual} days, now {now_gap} days: may be overwhelmed'))
+            now_gap = (datetime.now(timezone.utc) - ds[0]).days   # since their newest one: an older break counted too, so people who posted today were "slowing down"
+            if usual <= 14 and C.is_slow(usual, now_gap) and now_gap <= 75: out.append(('slowing', C.slow_text(usual, now_gap)))
     except Exception: pass
     return out
 
@@ -368,11 +376,19 @@ HIRE = re.compile(r'(?i)\[?\s*hiring\s*\]?|looking for (an? )?(video |youtube |l
 FORHIRE = re.compile(r'(?i)\[\s*for hire\s*\]|\bfor hire\b')
 
 
+def _link(u):
+    """the same page, however the link was copied"""
+    u = re.sub(r'^(?i:https?)://(?i:www\.|old\.|m\.)?', '', str(u or '').strip()); u = re.sub(r'(?i)^youtu\.be/([\w-]+).*', r'youtube.com/watch?v=\1', u)
+    page, _, q = u.partition('#')[0].partition('?')
+    q = '&'.join(sorted(x for x in q.split('&') if x and not re.match(r'(?i)(utm\w*|si|feature|share\w*|ref\w*|t|fbclid|gclid|context|pp|igsh)(=|$)', x)))   # tracking bits; "watch?v=..." is what tells two videos apart
+    return page.rstrip('/').lower() + ('?' + q if q else '')
+
+
 def radar(limit=40):
     S = C.load_settings(); seen = set(S.get('radar_seen') or []); posts, errs = [], []
     for sub, q in RADAR:
         url = f'https://www.reddit.com/r/{sub}/search.json?' + urllib.parse.urlencode({'q': q, 'restrict_sr': 1, 'sort': 'new', 't': 'week', 'limit': 25})
-        try: d = json.loads(_get(url, timeout=10, headers={'User-Agent': 'SwipeReachStudio/1.0 (job radar)'}))
+        try: d = json.loads(_get(url, timeout=10, limit=4000000, headers={'User-Agent': 'SwipeReachStudio/1.0 (job radar)'}))   # 25 long posts are more than 250 KB: cut off, the answer couldn't be read
         except Exception as e: errs.append(f'r/{sub}: {e}'); continue
         for c in (d.get('data') or {}).get('children', []):
             p = c.get('data') or {}; t = p.get('title') or ''; body = p.get('selftext') or ''
@@ -384,7 +400,10 @@ def radar(limit=40):
     uniq = {}
     for p in sorted(posts, key=lambda p: p['when'], reverse=True): uniq.setdefault(p['id'], p)
     out = list(uniq.values())[:limit]
-    S['radar_seen'] = (list(seen) + [p['id'] for p in out if p['id'] not in seen])[-2000:]; C.save_settings(S)
+    mine = {_link(l.get('url')) for l in C.leads_ro() if l.get('mode') == 'manual' and l.get('url')}
+    for p in out: p['mine'] = _link(p['url']) in mine   # you already wrote to this one
+    S = C.load_settings()   # again: reading Reddit takes a while, and what you changed in Setup meanwhile was put back to the old value
+    S['radar_seen'] = (list(S.get('radar_seen') or []) + [p['id'] for p in out if p['id'] not in seen])[-2000:]; C.save_settings(S)
     return {'posts': out, 'errors': errs[:3]}
 
 
@@ -413,9 +432,11 @@ def price(lead):
     # (scaled to this channel's tier, so a big channel's minute is worth more than a small one's)
     mins = _typical_minutes(lead)
     if mins:
+        real = mins; mins = mins if mins <= 30 else min(45, 30 + (mins - 30) * 0.25)   # a 3-hour stream isn't 18x the work: it came out at $1,000+ a video for a 900-view channel
         f = ((lo + hi) / 2) / 200.0; adj = (mins - 11.5) * (10 if mins > 11.5 else 15) * f
         adj = max(adj, -0.45 * lo); lo, hi = lo + adj, hi + adj
-        if abs(mins - 11.5) >= 2: why.append(f'their videos run ~{round(mins)} min')
+        if abs(mins - 11.5) >= 2: why.append(f'their videos run ~{round(real)} min' + (', so agree on the length first' if real > 45 else ''))
+        mins = real
     rnd = lambda x: int(round(x / 10.0) * 10)
     span = f'~{round(mins)} min video' if mins else '10-20 min video'
     return {'low': rnd(lo), 'high': rnd(hi), 'text': f'${rnd(lo)}-{rnd(hi)} per {span}', 'why': ', '.join(why) or 'based on their views',
@@ -438,8 +459,8 @@ def _typical_minutes(lead):
 # =====================================================================================================
 def ntfy_topic(create=False):
     S = C.load_settings(); t = S.get('ntfy_topic')
-    if not t and create:
-        t = 'swipereach-' + ''.join(random.choice(string.ascii_lowercase + string.digits) for _ in range(12)); S['ntfy_topic'] = t; C.save_settings(S)
+    if not t and create:   # turned off and on again: the same name, or the phone keeps listening to the old one and hears nothing
+        t = S.get('ntfy_last') or 'swipereach-' + ''.join(random.choice(string.ascii_lowercase + string.digits) for _ in range(12)); S['ntfy_topic'] = t; C.save_settings(S)
     return t
 
 
@@ -447,7 +468,7 @@ def notify(title, msg, url=None):
     t = C.load_settings().get('ntfy_topic')
     if not t: return False
     try:
-        h = {'Title': title.encode('ascii', 'ignore').decode() or 'SwipeReach', 'Tags': 'tada'}
+        h = {'Title': title if title.isascii() else '=?UTF-8?B?' + __import__('base64').b64encode(title.encode('utf-8')).decode() + '?=', 'Tags': 'tada'}   # names with accents or emoji lost those letters
         if url: h['Click'] = url
         req = urllib.request.Request('https://ntfy.sh/' + t, data=msg.encode('utf-8'), headers=h, method='POST')
         urllib.request.urlopen(req, timeout=8).read(); return True
@@ -466,27 +487,132 @@ def _text_of(payload):
         t = _text_of(p)
         if t: return t
     if (payload.get('body') or {}).get('data'):
-        h = base64.urlsafe_b64decode(payload['body']['data'] + '==').decode('utf-8', 'ignore'); return re.sub(r'<[^>]+>', ' ', h)
+        return _html_text(base64.urlsafe_b64decode(payload['body']['data'] + '==').decode('utf-8', 'ignore'))
     return ''
 
 
+def _html_text(h):
+    """an HTML-only email as plain lines, without the quoted email under it (Gmail/Outlook/Apple put it in a quote block; tags stripped
+    to one line used to keep the whole quoted original, so words in YOUR email decided how their reply was read)"""
+    import html as _h
+    h = re.split(r'(?is)<div[^>]*class="[^"]*gmail_quote|<blockquote|<div[^>]*id="(appendonsend|divRplyFwdMsg)"|<hr\b', h)[0]
+    h = re.sub(r'(?is)<(script|style)[^>]*>.*?</\1>', ' ', h)
+    h = re.sub(r'(?i)<br\s*/?>|</(p|div|li|tr|h\d)>', '\n', h)
+    return _h.unescape(re.sub(r'<[^>]+>', ' ', h))
+
+
+_QUOTE = re.compile(r'(?ms)^\s*On\b[^\n]{0,200}(\n[^\n]{0,200}){0,2}?wrote:\s*$|^\s*>|^-{2,}\s*Original Message|^_{8,}\s*$|^From:[^\n]*\n(Sent|Date):|^Sent from my ')
+def _new_words(txt):
+    """just their new words, not the quoted history or "Sent from my iPhone" """
+    return _QUOTE.split(txt or '', maxsplit=1)[0].strip()
+
+
+def talk(lead, n=8):
+    """the conversation so far, oldest first: [('you' | 'them', words)], drafts and auto-replies left out"""
+    import sr_compose as X
+    svc = X.gmail(); me = X._me(svc)
+    t = svc.users().threads().get(userId='me', id=lead['outreach']['thread_id'], format='full').execute()
+    return [('you' if X.is_mine(m, me) else 'them', _new_words(_text_of(m.get('payload')))[:700]) for m in t['messages'] if 'DRAFT' not in m.get('labelIds', []) and (X.is_mine(m, me) or not X.is_auto(m))][-n:]
+def old_nudge(lead):
+    """they wrote again while one of the app's own nudges ("does that work for you?") was still in Drafts: its draft id, so your answer takes its place. Anything you typed yourself is never touched"""
+    import sr_compose as X
+    svc = X.gmail(); me = X._me(svc)
+    t = svc.users().threads().get(userId='me', id=lead['outreach']['thread_id'], format='full').execute(); ms = t['messages']
+    real = [m for m in ms if 'DRAFT' not in m.get('labelIds', []) and not X.is_auto(m)]; dr = [m for m in ms if 'DRAFT' in m.get('labelIds', [])]
+    if not real or X.is_mine(real[-1], me) or len(dr) != 1 or not dr[0].get('id'): return None
+    n = lead.get('first_name') or ''; own = {X.fix(v(n)).strip().lower() for vs in X.BC_VARIANTS.values() for v in vs} | {v(n).strip().lower() for vs in X.BC_VARIANTS.values() for v in vs}
+    if _new_words(_text_of(dr[0].get('payload'))).strip().lower() not in own: return None
+    tok = None
+    for _ in range(10):
+        r = svc.users().drafts().list(userId='me', maxResults=500, pageToken=tok).execute(); tok = r.get('nextPageToken')
+        d = next((d['id'] for d in r.get('drafts') or [] if (d.get('message') or {}).get('id') == dr[0]['id']), None)
+        if d or not tok: return d
 def their_last_reply(lead):
     import sr_compose as X
     svc = X.gmail(); me = X._me(svc); o = lead.get('outreach') or {}
     t = svc.users().threads().get(userId='me', id=o['thread_id'], format='full').execute()
     hdr = lambda m, k: next((h['value'] for h in m.get('payload', {}).get('headers', []) if h['name'] == k), '')
-    theirs = [m for m in t['messages'] if 'DRAFT' not in m.get('labelIds', []) and me not in hdr(m, 'From').lower()]
+    theirs = [m for m in t['messages'] if 'DRAFT' not in m.get('labelIds', []) and not X.is_mine(m, me) and not X.is_auto(m)]
     if not theirs: return ''
     txt = _text_of(theirs[-1].get('payload'))
-    txt = re.split(r'(?m)^On .{5,80}wrote:\s*$|^>|^-{2,}\s*Original Message', txt)[0]   # just their new words, not the quoted history
-    return txt.strip()[:3000]
+    return _new_words(txt)[:3000]
 
 
-def kind_of(reply):
-    r = (reply or '').lower()
-    if re.search(r"\b(not interested|no thanks|no thank you|we('re| are) good|already have|not looking|pass on this|unsubscribe|stop emailing)\b", r): return 'no'
-    if re.search(r'\b(rate|rates|price|pricing|cost|charge|budget|how much|per video|quote)\b', r): return 'price'
-    if re.search(r'\b(sure|yes|yeah|yep|go ahead|send it|sounds good|love to see|happy to see|would love|let.?s see|absolutely|ok|okay)\b', r): return 'sure'
+_NO = re.compile(r"\b(not (really )?interested|no,? (thanks|thank you|thx|ty)|no thx|thanks,? but no|(thanks|thank you),? but (i|we)('m| am|'re| are)? ?(good|ok|okay|fine|set)|"
+                 r"not (right )?now|not at (the|this) (moment|time)|maybe (later|another time|in the future)|(we|i)('ll| will)? pass|pass on (this|it|that)|"
+                 r"(we|i)('re| are|'m| am) (good|all set|set|fine)(,? thanks| for now|\s*[.!]?\s*$)|already (have|got|work with)|(edit|do) (my|our) own|not looking|not for (me|us)|"
+                 r"not (a )?(good )?fit|not sure (this|it|that)('s| is| would be)? ?(for (me|us)|a (good )?fit|right for)|isn'?t (for (me|us)|a (good )?fit)|not in (the|our) budget|can'?t afford|unsubscribe|remove me|take me off|stop (emailing|messaging|contacting)|don'?t (email|contact|message)|"
+                 r"^\W*no\W*$|^\W*not really\W*$|^\W*no[,.!]\s)")
+_NOT_SURE = re.compile(r"\bnot (so |really |too |quite )?(sure|ok|okay|keen|convinced)\b|\bno ok\b")
+# "Want to see what I mean?" gets "like what?" / "what did you have in mind?" more than "sure": that's a yes to being shown
+_CURIOUS = re.compile(r"\bwhat (change|tweak|do you mean|do you have in mind|did you (have in mind|notice|see|spot|mean)|would you (change|do|tweak|suggest))\b|\bwhat('s| is) (the|this|that|your) (small |one |little )?(change|idea|tweak|suggestion)\b|"
+                      r"^\W*(what is it|like what|how so|do tell|such as|explain|please explain|of course)\W*$|\btell me more\b(?! about (you|your|what you)\b)|\blike what\?|\ball ears\b|\bi'?m listening\b|\blet'?s hear\b|\bhear more\b")
+# more ways people say no: "I have an editor", "nah", "my husband edits them", "please stop" were read as questions, so they got an answer draft and nudges
+_NO2 = re.compile(r"^\W*((lol|haha|sorry|um|hmm)\W+)?(no|nope|nah|naw)\W*($|\s(i'?m|we'?re|not|thx|ty|sorry)\b)|^\W*(nope|nah|naw)\b|\b(we|i)('re| are|'m| am) all set\b|\b(please|just) stop\b(?! by)|\bleave me alone\b|^\W*(this is )?(spam|a? ?scam)\W*$|\bstop (spamming|this)\b|"
+                  r"\bdon'?t (really |currently |actually )?(need|want) (an? |any |your |more |the |this\b|it\b)?(new |video )?(editor|editors|editing|edits|help|services?|\W*$)|\bdon'?t have (the|a|any|enough) (budget|money|funds)\b|"
+                  r"\b(happy|content|satisfied) with (my|our|how|the way|what i|what we) |\b(love|enjoy|like|prefer) (to edit|editing|doing)\b[^.?!]{0,25}\b(my|our|it|them)|\b(edit|do) (it|them|everything|all of it|(all )?(of )?(my|our) (own )?(videos|stuff|editing)) (all )?(myself|ourselves)\b|\bi edit (it |them |everything )?myself\b|\bdo all (of )?my own\b")
+_HAS = re.compile(r"\b(i|we)('ve| have|'ve got| have got| got)( already)? (an?|my|our|two|a great|a good)( own| full[- ]time| in[- ]house| regular| great| good| dedicated)* (editor|editors|editing team|team|guy)\b|\b(husband|wife|son|daughter|brother|sister|friend|partner|team|cousin) (already )?(edits|does (it|the edit\w*|my edit\w*|all))\b")
+_OPEN = re.compile(r"\bbut\b.*\b(open|curious|interested|send|show|see|leaving|leaves|left|quit|looking for|love to|happy to)\b")
+_YES2 = re.compile(r"^\W*(yes|yeah)?\W*(please|fire away|hit me( up)?|def(initely)?|y|love to|by all means|of course i do|feel free|shoot|bring it on|\U0001F44C|\U0001F64C|\U0001F64F|\U0001F525)\W*$|\b(yup|yess+|yea|yah)\b|\b(definitely|certainly)\b(?!,? not)|\b(always|totally|very) (open|happy|keen|up) (to|for)\b|"
+                   r"\bwhat('s| is) wrong\b|\bwhat do you see\b|^\W*(can|could) you (please )?explain what you mean\W*$|\bgot my attention\b|\bplease share\b|\b(can|could|may) i see (it|that|what|them)\b|\bpermission granted\b")
+# v121: 88 everyday answers tried, 40 were read as "a question": a no then got an answer draft and nudges, a yes got no trial clock
+_NO3 = re.compile(r"\b(not|aren'?t|ain'?t) (currently |really |actively |even )?(taking on|hiring|outsourcing|accepting|in the market)\b|\b(don'?t|do not|never) (currently |really )?(outsource|hire|use editors)\b|\bfully staffed\b|\b(do|keep|handle|edit)\w* (it |them |this |that |everything |all |our editing |my editing )*in[- ]?house\b|"
+                  r"\b(stick|sticking|stay|staying) with (my|our|what|how|the way)\b|\bkeep (doing|editing|handling) (it|them|this|my|our|everything)\b|\bno need\b(?! to\b)|^\W*(it'?s |that'?s )?not necessary\b|\b(to|will|must|'ll|gonna|respectfully|politely) (have to |respectfully |politely )*decline\b|"
+                  r"\b(my|our) (editor|team|husband|wife|son|daughter|brother|sister|friend|partner|guy) (already )?(handles|does|takes care of|edits)\b|\bi'?m (ok|okay|fine|good),? (but )?(thanks|thank you|thx)\b|\b(thanks|thank you|appreciate (it|that|the \w+)),? but (no|nah)\b|"
+                  r"\bretired from\b|\b(quit|leaving|left|done with) youtube\b|\bno longer (make|making|do|doing|post|posting|upload|uploading|active)\b|\bbut i (like|love|prefer) (my|how|it|the way)\b|^\W*((i'?ll|i'?m gonna|gonna|we'?ll|hard|easy) )*pass\W*$|"
+                  r"\bcan'?t (right now|at the moment|at this time|take (this|it|you|anyone|anything) on|commit)\b|\b(i'?d|i would|we'?d) rather (not|keep|do|stay|edit)\b|"
+                  r"\b(got|have) (it|this|that|everything) covered\b|\bno budget\b(?![^?]*\?)|^\W*(sorry\W+)?wrong (person|email|address)\b|\bdon'?t want to (see|hear|know|change)\b|^\W*(yeah\W+)?i don'?t think so\b|\bafraid not\b|\bunfortunately,? (not|no)\b|^\W*(maybe |perhaps )?next (year|month)\W*$|"
+                  r"\bnot in need\b|^\W*(we'?re |i'?m |it'?s )?all good( here)?\b(?!,? (send|show))|\bnot my thing\b|\bprefer not\b|\bnot something (i|we) (need|want|do)\b|\bnot (currently |really )?taking (any|on|offers)\b|\b(i|we) (work|edit) alone\b|\b(already|currently) (working|work) with\b|\bnothing personal\b[^?]*\bno\b")
+_YES3 = re.compile(r"\bi('?d| do| would| really)* (want|like|love) to (see|hear|know|take a look|have a look)\b(?! (at )?(your|about|more about|who|how you|some))|^\W*i (would|do)\W*$|^\W*(s[i\u00ed]|oui|ja|claro|sim|da)\b[\s\W]*(claro|por favor|bitte|please|s'il (te|vous) pla[i\u00ee]t)?\W*$|"
+                   r"^\W*((ok|okay|hey|hi|hm+|oh)\W+)?(which (part|video|one|bit|moment|section)|what (part|bit|section|moment))\b(?! of the (world|country))|\bdo you have (an?|any) examples?\b|\ball for (it|that|this|feedback|improv\w+)\b|\bfeedback is (always |very )?(welcome|appreciated)\b|"
+                   r"\b(i'?m|we'?re|i am|we are) (always |very |pretty )?open to (it|that|this|feedback|ideas|suggestions|seeing|hearing|a look)\b|\b(let me|happy to|glad to|i'?ll|i can|i could) (take|have) a look\b(?! at (your|you))|^\W*(okie|okey)[ -]?dokie?\b|\bsend (away|them|yours?)\b(?! portfolio| website| rates?)|\bi'?m game\b|\b(what|how) (exactly |specifically )?would (you|that|it) (do|fix|change|improve|look|work|edit|approach)\b|\bgood with (that|this|it)\b|\bi(ntrigued|'?m intrigued)\b|\bhit me with\b|^\W*(oh\W+)?(really\W+)?tell me\W*$|^\W*(go|proceed|continue|elaborate)\W*$")
+# v128: answers to a job application, and short answers in other languages: 46 of 66 were read as "a question" ("the position has been filled" got nudges)
+_NO4 = re.compile(r"\b(been|already|is|was|now) (now )?filled\b|\b(found|hired|chose|chosen|picked|selected|went with|going with|go with|gone with) (someone|somebody|another|an editor|a different|a new editor|other)\b|\balready (hired|found (one|someone))\b|"
+                  r"\b(won'?t|will not|not|unable to|can'?t) (be )?(moving|move|proceed|proceeding|going|continue|continuing) (forward|ahead|with your)\b|\bdifferent direction\b|\b(role|position|job|spot|opening|vacancy)( is| has been| was)?( now)? (closed|filled|taken)\b|"
+                  r"\bno longer (hiring|looking|need|searching|open|accepting)\b|\b(not|aren'?t) what (we|i)('re| are|'m| am) (looking|after)\b|"
+                  r"\b(ended up|decided on) (hiring|going with|choosing)\b|\b(decided|chosen) not to (move|go|proceed|continue)\b|\bapplications? (are|is)( now)? closed\b|\b(fully|all) staffed\b|\bstaffed up\b|\bya ten(go|emos) (un |una )?editor|\bd[ée]j[àa] un (monteur|[ée]diteur)|\b(schon|bereits) (einen|eine) (editor|cutter)|\bj[áa] ten(ho|emos) (um )?editor|"
+                  r"\bno,? gracias\b|\bnon,? merci\b|^\W*(no,? (gracias|grazie)|n[ãa]o,? obrigad[oa]|non,? merci|nein\b|nee\b|nie,? dzi|kein(e)? interesse|(je ne suis )?pas int[ée]ress|no me interesa|no estoy interesad|n[ãa]o (tenho interesse|estou interessad))")
+_STILL = re.compile(r"\b(haven'?t|hasn'?t|not|isn'?t|aren'?t|didn'?t|before|until|if)\b[^.!?]{0,25}\b(filled|found|find|hired?|chosen?|picked|closed|decided|taken)\b|\bstill (open|looking|hiring|available)\b")
+_YES4 = re.compile(r"\b(do|up for|give you|start with|open to|forward with|send|like|offer you|try)\b[^.?!]{0,20}\b(trial|test (edit|project|video|clip)|sample edit)\b(?! cost)|"
+                   r"^\W*(s[ií],? (claro|por favor|gracias)|s[ií]\W*$|claro\b(?! que no)|por supuesto|dale\W*$|certo\W*$|va bene|me interesa\b|([çc]a )?m'int[ée]resse\b|sim\b|oui\b|bien s[ûu]r|avec plaisir|ja\b(?!,? aber)|gerne\b)")
+_PRICE4 = re.compile(r"\b(cu[áa]nto (cuesta|cobras?|vale|es|ser[íi]a)|combien|was kostet|wie ?viel|quanto (custa|cobra|costa|fica)|wat kost|hoeveel)\b")
+_AVAIL = re.compile(r"\bare you (still |also )?(free|available)\b(?= (to|on|at|for a|this|next|today|tomorrow|now|later|mon|tue|wed|thu|fri|sat|sun))")
+_NO5 = re.compile(r"^\W*(yeah|yea|ya|oh|um+|eh|lol|haha)[\s,.]+(no|nah|nope)\b(?!,? (problem|worries|go|send|show))|\b(fuck|piss|bugger|sod|back) off\b|\bget lost\b|\bgo away\b|\b(it'?s|that'?s|gonna be|will be) a (hard |firm |polite )?no\b|\b(hard|firm) no\b|"
+                  r"\bbut (i|we) (really |actually |just |do )?(enjoy|love|like|prefer) (editing|doing|to edit|to do)\b")
+_YES5 = re.compile(r"^\W*(down|ya+|bet|sur|shure|yeh|ye|aight|alright|fine|cool|perfect|deal)\W*$|\b(can'?t|won'?t|wouldn'?t|couldn'?t|doesn'?t) hurt to (look|see|try|hear|take)\b|\b(i'?d|i would|we'?d|we would) be (totally |very |more than |definitely )?(open|down|up|happy|glad|willing) (to|for) (see|seeing|hear|hearing|look|looking|a look|take|taking|it|that)\b|\bworth a (look|try|shot)\b")
+_PRICE5 = re.compile(r"\b(fees?|(the|a|any) catch)\b[^.!]*\?|\bwhat'?s the catch\b|^\W*whats the catch\W*$")
+_THUMB = re.compile(r'[\s\W]*(\U0001F44D[\U0001F3FB-\U0001F3FF]?|:\+1:|\(y\))[\s\W]*')
+def kind_of(reply, style=''):
+    """_kind plus the thumbs up: the older emails said "not looking? just reply with a 👍"; "Want to see what I mean?" + 👍 is a yes"""
+    r = (reply or '').lower().replace('\u2019', "'").strip()
+    if _THUMB.fullmatch(r) and style in ('winner', 'seven', 'insight', 'best', 'deep'): return 'sure'
+    k = _kind(reply)
+    if k == 'no': return k
+    if _NO5.search(r) and not _OPEN.search(r) and not re.search(r"\b(send (it|that|me|over)|show me|let me see|go ahead)\b", r): return 'no'
+    if k == 'question' and _PRICE5.search(r): return 'price'
+    if k == 'question' and _YES5.search(_NOT_SURE.sub(' ', r)): return 'sure'
+    if any(_NO4.search(x) for x in re.findall(r'[^.!?\n]+[.!?\n]?', r) if not re.match(r'\W*(have|has|did|do|does|is|are|was|were|why|who|what|how|when|if)\b.*\?\W*$', x)) and not _STILL.search(r) and not _OPEN.search(r): return 'no'
+    if k == 'price' and _AVAIL.search(r) and _kind(_AVAIL.sub(' ', r)) != 'price': k = 'question'   # "are you free Monday?" is not about money
+    if k == 'question' and _PRICE4.search(r): return 'price'
+    if k == 'question' and _YES4.search(r): return 'sure'
+    if _NO3.search(r) and not _OPEN.search(r) and not (k == 'sure' and re.match(r"\W*(yes|absolutely|definitely|sure)\b(?!,? (but|no))", r)) and not re.search(r"\b(send (it|that|me|over)|show me|let me see|go ahead)\b", r): return 'no'
+    if k == 'question' and re.search(r"\b(is|are) (this|it|that|you) (a )?(paid|paying)\b", r): return 'price'
+    if _NO2.search(r) and not (k == 'sure' and _OPEN.search(r)): return 'no'
+    if _HAS.search(r) and not _OPEN.search(r) and k != 'sure': return 'no'
+    if k == 'question' and not _AVAIL.search(r) and re.search(r"\b(is|are) (this|it|that|you) (really |actually )?(doing (this|it) )?(for )?free\b", r): return 'price'
+    if k == 'question' and (_YES2.search(_NOT_SURE.sub(' ', r)) or _YES3.search(_NOT_SURE.sub(' ', r))): return 'sure'
+    return k
+def _kind(reply):
+    """what their answer means. 'no' first: a no read as a yes drafted "Awesome! I'll get started" to someone who said "not sure this is for me"
+    (the template is what goes out while Claude is signed out), and a no read as a question got follow-up nudges"""
+    r = (reply or '').lower().replace('\u2019', "'").strip()
+    if _NO.search(r) or re.fullmatch(r'[\s\W]*(\U0001F44D[\U0001F3FB-\U0001F3FF]?|:\+1:|\(y\))[\s\W]*', r): return 'no'   # a lone 👍 answers your own "not looking? just reply with a 👍'
+    if re.search(r'\b(rate|rates|price|pricing|cost|costs|charge|budget|how much|per video|quote)\b', r): return 'price'
+    r2 = _NOT_SURE.sub(' ', r)   # "not sure" / "not ok" are not a yes
+    ask = re.search(r"\b(send (it|that|me|over|the)|show me|let me see|let.?s see|go ahead|go for it|please do|do it|go on|i'?m down|down for it)\b", r2)
+    if re.search(r"\b(i know|i'?m aware|been meaning to|working on it)\b", r2) and not ask: return 'question'   # "yeah I know, I've been meaning to fix it" agrees with you, it doesn't ask for the edit
+    if ask or _CURIOUS.search(r2) or re.search(r"\b(sure|yes|yeah|yep|sounds good|love to see|happy to see|would love|i'?d love (that|it|to)|absolutely|ok|okay|why not|sounds (cool|great|fun|interesting|awesome)|"
+                         r"(that|it) (would|'?d) be (great|cool|awesome|nice|sick|amazing)|i'?m (interested|curious|keen)|interested|curious)\b", r2): return 'sure'
     return 'question'
 
 
@@ -494,7 +620,7 @@ def call_slots(lead, n=2):
     """two specific times for a quick call, in THEIR time (Josh: 'I'm free Tuesday at 2PM or Thursday at 4PM'). Setting call_slots overrides."""
     own = (C.load_settings().get('call_slots') or '').strip()
     if own: return own
-    off = TZ.get(str(lead.get('country') or '').upper(), -5)
+    off = tz_of(lead)
     local = datetime.now(timezone.utc) + timedelta(hours=off); out = []; d = local + timedelta(days=1)
     hours = [14, 16]
     while len(out) < n:
@@ -503,34 +629,89 @@ def call_slots(lead, n=2):
     return ' or '.join(out) + ' your time'
 
 
-def reply_text(lead, reply):
+_ASKS = [   # what they actually asked, for the answers written without Claude ("Who is this?" got "easiest is a quick call so I can answer properly")
+    ('work', r"\b(portfolio|(examples?|samples?) of (your|the|any|some|past|previous) ?\w* ?(work|edits?|editing|videos?)|(your|past|previous|other) (work|edits)\b|show ?reel|your reel|(any|some|have) (examples|samples)\b)"),
+    ('auto', r"\b(automated|(is|are) (this|you) (an? )?(ai|bot|real|spam|scam)|mass (email|mail)|chat ?gpt|real person)\b"),
+    ('who', r"\bwho('?s| is| are) (this|you)\b|\bdo i know you\b|\bhave we met\b|\bwhat do you do\b"),
+    ('found', r"\bhow('?d| did) you (find|come across|hear about|discover|get)\b|\bwhere did you (find|get)\b"),
+    ('manager', r"\b(talk|speak|reach out|write|go|contact|email|check|message) ?(to|with|through)? my (manager|agent|assistant|team|management|producer|partner|husband|wife)\b|\bmy (manager|agent|assistant|management|producer) (handles|takes care|deals|does|will)\b"),
+    ('free', r"\bfree\b"),
+    ('which', r"\b(which|what) (part|bit|moment|section|change|tweak|video)\b|\bwhat (do|did) you mean\b|\bwhat('?s| is| was) (it|that|the (change|tweak|idea))\b|\bwhat (did you (see|notice)|would you change)\b"),
+    ('call', r"\b(a|quick|do|have|on|jump on a|the) (call|zoom|chat)\b|\bcall me\b")]
+def asked(reply):
+    """which plain question they asked, '' when none of these"""
+    r = (reply or '').lower().replace('\u2019', "'")
+    return next((k for k, p in _ASKS if re.search(p, r)), '')
+def plain_answer(lead, reply, kind, slots, which):
+    """a short answer to what they asked, without Claude; None = the usual template fits"""
+    import sr_compose as X
+    a = asked(reply); n = lead.get('first_name') or ''; hi = f"Hey{' ' + n if n else ''}! "; seen = bool(lead.get('sample_sent')) or lead.get('status') in ('pitched', 'client')
+    if kind == 'no' or not a or seen: return None
+    offer = f"Want me to put together a quick 15-20 second version of {which} so you can see what I mean?"
+    if (lead.get('outreach') or {}).get('style') == 'warm' or lead.get('mode') == 'manual': offer = "Happy to start with a quick trial on a short section if that makes it an easier call."   # they were hiring: no "your newest one"
+    elif kind == 'sure' and a != 'work': offer = f"I'll put together a quick 15-20 second version of {which} so you can see what I mean 🙂"   # they said yes already
+    if a == 'work':
+        u = X.portfolio_link(lead); return hi + (f"Here's some of my work: {u}\n\n" if u else "Easiest way to show you is on your own video. ") + offer
+    if kind == 'price': return hi + f"The short 15-20 second version is free, no strings. If you like it, we can hop on a quick call and I'll give you a price that fits. Want me to put it together?" if a == 'free' else None
+    if a in ('who', 'auto'): return hi + f"I'm Ritch, I edit long-form YouTube videos. {offer}"
+    if a == 'found': return hi + f"I came across your channel on YouTube. I edit long-form videos, so I always notice how they open. {offer}"
+    if a == 'manager' and '@' not in (reply or ''): return hi + "Happy to go through them. What's the best email to reach them at?"
+    if a == 'which' and (lead.get('outreach') or {}).get('style') == 'winner':
+        here = '' if X.winner_fields(lead).get('mode') == 'note' else "It's the opening, the first 20 seconds or so. "
+        if re.search(r'(which|what) video', (reply or '').lower()): here = (f'The one called "{X._subj_title(t)}". ' if (t := (emailed_video(lead) or {}).get('title')) else '')
+        return hi + here + f"It's easier to show than explain, so I'll put together a quick 15-20 second version of {which} and send it over in the next day or two 🙂"
+    if a == 'call' and kind != 'sure': return hi + f"Happy to! I'm free {slots}. If you had another time in mind, just tell me and I'll see if I can make it work."
+    return None
+def reply_text(lead, reply, convo=None):
     """their reply -> your answer: Claude with your master doc when it can, otherwise your own short templates"""
     import sr_compose as X
-    k = kind_of(reply); n = lead.get('first_name') or ''; p = price(lead)
-    trial = lead.get('status') in ('pitched', 'client') or bool(lead.get('sample_sent'))   # they've seen the 15-20 s edit
+    k = kind_of(reply, (lead.get('outreach') or {}).get('style')); n = lead.get('first_name') or ''; p = price(lead)
+    trial = lead.get('status') in ('pitched', 'meeting', 'client') or bool(lead.get('sample_sent'))   # they've seen the 15-20 s edit
+    who = [w for w, _ in convo or []]; later = 'them' in who and 'you' in who[who.index('them'):]   # you answered them before: this is a conversation now, not the first yes
+    busy = C.load_settings().get('have_client', True) is not False   # your Setup switch: the 'another creator' line only while it's true
     slots = call_slots(lead); ins = (lead.get('outreach') or {}).get('style') == 'insight'
+    bz = "I'm editing for another creator right now, but I can fit yours in this week. " if busy else ''; W = X.winner_fields(lead)
+    ev = emailed_video(lead); moved = ev is not lead.get('latest_video') and ev.get('title')   # they posted again since your email: "your newest one" would be another video
+    which = f'"{X._subj_title(ev["title"])}"' if moved else 'your newest one'
+    skip_ = {str(lead.get('email') or '').lower()}; ref = next((e for e in re.findall(r'[\w.+-]+@[\w-]+\.[\w.-]*\w', reply or '') if e.lower() not in skip_), '')   # "email my manager at ..."
+    to_ = f", and I'll send it to {ref}" if ref and re.search(r'(?i)\b(?:to|at)\s+(?:me at\s+)?' + re.escape(ref), reply or '') else ''   # "send it to my manager at bob@..."
+    call_ = re.search(r'(?i)\b(?:call|zoom|chat|meet|meeting)\b', reply or '') and re.search(r'(?i)\b(?:free|available|when|hop on|jump on|schedule|book|can we|could we|let\'?s|want to)\b', reply or '') and not re.search(r'(?i)\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|\btomorrow\b|\d ?(?:am|pm)\b', reply or '')   # they named a time: don't answer with other ones
     tmpl = {'sure': (f"Awesome{', ' + n if n else ''}! I'll put together a quick 15-20 second version so you can see exactly what I mean, and send it over in the next day or two 🙂 "
                      f"Happy to walk you through it on a quick call too. I'm free {slots}." if ins else
-                     f"Awesome{', ' + n if n else ''}! I'll get started on it and send it over in the next day or two 🙂 Is there a video you'd like me to use, or should I pick one?"),
+                     (f"Awesome{', ' + n if n else ''}! {bz}I'll put together a quick 15-20 second version of {which} so you can see exactly what I mean{to_} 🙂"
+                      if (lead.get('outreach') or {}).get('style') == 'winner' else
+                      f"Awesome{', ' + n if n else ''}! I'll get started on it and send it over in the next day or two 🙂 Is there a video you'd like me to use, or should I pick one?")),
             'price': f"Great question! For videos like yours I usually charge around {re.sub(r' per .*$', '', p['text'])} per video ({p.get('monthly', '')} as a monthly setup), depending on length and how much "
-                     f"editing it needs. Happy to do the first short sample free so you can see if it's a fit. Want me to send it over?",
-            'price_later': f"Good question{', ' + n if n else ''}! It depends on the length and how much editing each video needs. Easiest is I send the 15-20 second edit first so you can see the fit, then we hop on a quick call and I'll give you a price that matches. I'm free {slots}.",
+                     f"editing it needs. Easiest is a quick 10-minute call so I can give you an exact number. I'm free {slots}.",
+            'price_later': f"Good question{', ' + n if n else ''}! It depends on the length and how much editing each video needs. Easiest is I {'do a quick trial on a short section' if (lead.get('outreach') or {}).get('style') == 'warm' or lead.get('mode') == 'manual' else 'send the 15-20 second edit'} first so you can see the fit, then we hop on a quick call and I'll give you a price that matches. I'm free {slots}.",
             'no': "Totally understand, thanks for getting back to me! If anything changes down the line, feel free to reach out anytime.",
-            'question': f"Thanks for getting back to me{', ' + n if n else ''}! Easiest is a quick call so I can answer properly. I'm free {slots}."}
+            'question': f"Perfect, thank you{', ' + n if n else ''}! I'll reach out to them there." if ref else f"Absolutely{', ' + n if n else ''}! I'm free {slots}. Does either of those work for you?" if call_ else f"Thanks for getting back to me{', ' + n if n else ''}! Easiest is a quick call so I can answer properly. I'm free {slots}."}
     try:
         prompt = (X.VOICE + "\nYou are replying, as Ritch (long-form video editor), to a creator who answered his cold email. Use Ritch's rules below. "
                   "Short (under 80 words), warm, human, no sign-off, no subject. If they said yes to the free 15-20 second sample, say you'll send it in a day or two. "
                   + (f"If they ask about price, a fair range for them is {p['text']}, and as an anchor {p.get('monthly', '')} as a regular monthly setup (only give prices if they asked). " if trial else
                      "NO PRICE YET: they haven't seen the free 15-20 second edit. If they ask about price, say it depends on length and complexity, you'll send the edit first so they can see the fit, then a price on a quick call. ") +
                   f"Editor Josh's rule: once they reply, the goal is a quick call. Don't explain what you do or type paragraphs. When it fits (price, questions, or after the edit), offer two specific times: 'I'm free {slots}.' " +
-                  ("They answered an insight email ('want me to show you?'): if they said yes, say you'll put together a quick 15-20 second version showing exactly what you meant, send it in a day or two, and offer the call times. " if ins else '') +
-                  "If they said sure, either say you'll send the edit in a day or two or ask what style they'd like. If they decline, be gracious in one or two lines.\n"
+                  ("They answered an insight email ('want me to show you?'): if they said yes, say you'll put together a quick 15-20 second version showing exactly what you meant, send it in a day or two, and offer the call times. " if ins and not later and not trial else '') +
+                  "If they said sure, either say you'll send the edit in a day or two or ask what style they'd like. If they decline, be gracious in one or two lines. Answer what they actually asked first, in one plain sentence: who you are (Ritch, a long-form video editor), how you found them (came across the channel on YouTube), which part you meant. If they ask whether it's automated, just say who you are; never claim the email was typed by hand. Never make up a client, a result, a number or a link. If they send you to a manager without an address, ask for the best email.\n"
+                  + (f"They asked for your work: include this link: {X.portfolio_link(lead)}\n" if asked(reply) == 'work' and X.portfolio_link(lead) else '')
+                  + (f"They gave another address to write to ({ref}): thank them in one line and say you'll reach out there. Don't pitch.\n" if ref else '')
+                  + ("They answered 'Want to see what I mean?' about the first 20 seconds of their newest video. If they said yes, " + ('include this line: "' + bz.strip() + '" and ' if busy else 'never say you are working with other creators, and ') + "say you'll send a quick 15-20 second version of " + (f'their video {which} (they posted a newer one since, so name this one).' if moved else 'their newest one.') + (f" What the email pointed at: {W.get('recent_change') or W.get('trial_fix')}. If they ask what you mean, answer with that in one plain sentence." if W.get('recent_change') or W.get('trial_fix') else '') + "\n" if (lead.get('outreach') or {}).get('style') == 'winner' and not later and not trial else '') +
+                  (("You already sent the free 15-20 second edit: never offer it again. If they like it, suggest a quick 10-minute call, then the price. " if lead.get('sample_sent') else '') + ("You already gave them a price. " if lead.get('status') == 'pitched' else '') if trial else '') +
+                  ("\nTHIS IS NOT THEIR FIRST ANSWER, and this wins over the rules above. The conversation so far, oldest first:\n<<<\n" + '\n---\n'.join(('RITCH: ' if w == 'you' else 'THEM: ') + x for w, x in convo) + "\n>>>\nAnswer only their newest message, in line with what was already said. Don't introduce yourself again, don't repeat an offer or a line that is already there, and never say something was done or sent unless the conversation shows it.\n" if later else '') +
                   "Ritch's rules:\n" + X._rules()[:6000] + f"\n\nTheir channel: {lead.get('title')} ({lead.get('niche')}). Their reply:\n<<<\n{reply}\n>>>\n"
                   'Reply ONLY with JSON: {"body": ""}')
         m = re.search(r'\{.*\}', X.ask_claude(prompt, 120), re.S)
         b = X.fix(json.loads(m.group(0))['body']).strip()
         if b: return {'body': b, 'kind': k, 'engine': 'claude'}
     except Exception: pass
+    own = plain_answer(lead, reply, k, slots, which)
+    if (later or trial) and k in ('sure', 'question') and not own:
+        hi = f"Awesome{', ' + n if n else ''}! " if k == 'sure' else ''; loved = re.search(r"\b(lov(e|ed|ing)|like(d)? (it|this|that)|(looks|was|is|it's|that's) (really |so |very )?(good|great|amazing|awesome|cool|sick|fire|perfect)|amazing|awesome|incredible|fantastic)\b", (reply or '').lower())
+        if lead.get('status') in ('pitched', 'client') and k == 'sure': own = hi + "Happy to get started. Which video should I take first?"
+        elif trial and (k == 'sure' or loved): own = f"Glad you liked it{', ' + n if n else ''}! Want to hop on a quick 10-minute call this week? I'd love to hear what you need, then I'll send a price that fits. I'm free {slots}." if loved else hi + f"Want to hop on a quick 10-minute call this week? I'd love to hear what you need, then I'll send a price that fits. I'm free {slots}."
+        elif k == 'sure': own = hi + "I'm on it, I'll send it over as soon as it's ready 🙂"
+    if own: return {'body': own, 'kind': k, 'engine': 'template'}
     return {'body': tmpl['price_later' if k == 'price' and not trial else k], 'kind': k, 'engine': 'template'}
 
 
@@ -539,14 +720,27 @@ def reply_draft(lead):
     if not (lead.get('outreach') or {}).get('thread_id'): return {'error': 'No email thread for this lead yet'}
     r = their_last_reply(lead)
     if not r: return {'error': "Couldn't find their reply in the thread"}
-    d = reply_text(lead, r)
-    did = X.followup_draft(lead, 0, d['body'])
+    try: convo = talk(lead)
+    except Exception: convo = None
+    d = reply_text(lead, r, convo)
+    try: old = old_nudge(lead)
+    except Exception: old = None
+    did = X.followup_draft(lead, 0, d['body'], old)
     return dict(d, draft_id=did, their_reply=r[:600])
 
 
 # =====================================================================================================
 # 9) SAMPLE EDIT KIT: the best 90 seconds of their video, downloaded and ready to edit
 # =====================================================================================================
+def promised(lead):
+    """(start, end, why) of the part of the newest video the email promised to re-cut. Before, the clip was a random stretch a third in,
+    so the first 20 seconds the email talks about weren't even in it"""
+    import sr_compose as X
+    W = X.winner_fields(lead)
+    if not W or W.get('skip') or W.get('recent_id') != (lead.get('latest_video') or {}).get('video_id'): return None
+    t = (W.get('trial_line') or {}).get('seconds'); y = W.get('y'); far = max([int(x) for x in (t, y) if x is not None] or [0])
+    if W.get('mode') == 'note' and (y or 0) > 90: return max(0, int(y) - 15), int(y) + 80, 'the part you noticed'
+    return 0, max(95, min(far + 30, 300)), 'the opening, what your email promised' + (f', up to the line at {far // 60}:{far % 60:02d} it needs' if far > 65 else '')
 def _pick_moment(lead, dur):
     """seconds to start at: Claude picks from the transcript when it can, else ~35% in (past the intro, before the outro)"""
     import sr_compose as X
@@ -563,12 +757,21 @@ def _pick_moment(lead, dur):
     return int(max(30, dur * 0.35)) if dur else 120, 'about a third in (past the intro)'
 
 
+def emailed_video(lead):
+    """the video the email was about. "Latest video" moves on when they post again (or the email used another recent one on purpose),
+    and the clip then came from a video the email never mentioned"""
+    import sr_compose as X
+    W = X.winner_fields(lead); lv = lead.get('latest_video') or {}
+    if (lead.get('outreach') or {}).get('style', 'winner') != 'winner' or not W or W.get('skip') or not W.get('recent_id') or W['recent_id'] == lv.get('video_id'): return lv
+    return {'video_id': W['recent_id'], 'title': W.get('recent_title') or ''}
+_GONE = re.compile(r'(?i)private video|video unavailable|has been removed|members[- ]only|join this channel|been terminated|not available in your country|premieres? in|live event')
 def sample_kit(lead, log=lambda m: None):
     import sr_compose as X, subprocess
+    lead = dict(lead, latest_video=emailed_video(lead))
     vid = (lead.get('latest_video') or {}).get('video_id')
-    if not vid: return {'error': 'No latest video for this lead'}
+    if not vid: return {'error': "there's no YouTube video saved for this lead, so there is nothing to clip. Ask them which video to use"}
     yd, ff = X._tool('yt-dlp'), X._tool('ffmpeg')
-    if not yd or not ff: return {'error': 'yt-dlp / ffmpeg missing in C:\\ZXP\\bin'}
+    if not yd or not ff: return {'error': "Two helper programs are missing (yt-dlp and ffmpeg, in C:\\ZXP\\bin), so the clip can't be downloaded"}
     try: X.lead_transcript(lead)
     except Exception: pass
     dur = 0
@@ -576,20 +779,30 @@ def sample_kit(lead, log=lambda m: None):
         p = subprocess.run([yd] + X._jsrt(yd) + ['--no-warnings', '--print', 'duration', 'https://www.youtube.com/watch?v=' + vid], capture_output=True, text=True, timeout=60, creationflags=X.NOFLAGS)
         dur = float((p.stdout or '0').strip().splitlines()[0])
     except Exception: pass
-    start, why = _pick_moment(lead, dur)
-    end = start + 95
+    pr = promised(lead)
+    if pr: start, end, why = pr
+    else: start, why = _pick_moment(lead, dur); end = start + 95
     safe = re.sub(r'[^\w\- ]', '', lead.get('title') or vid).strip()[:60] or vid
     d = os.path.join(os.path.expanduser('~'), 'Videos', 'SwipeReach Samples', safe); os.makedirs(d, exist_ok=True)
     out = os.path.join(d, f'{safe} - {start // 60}m{start % 60:02d}s.mp4')
-    log(f'downloading {start // 60}:{start % 60:02d}-{end // 60}:{end % 60:02d} of their latest video')
-    p = subprocess.run([yd] + X._jsrt(yd) + ['--no-warnings', '--no-playlist', '-f', 'bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b',
+    log(f'downloading {start // 60}:{start % 60:02d}-{end // 60}:{end % 60:02d} of their video')
+    def get():
+        try: return subprocess.run([yd] + X._jsrt(yd) + ['--no-warnings', '--no-playlist', '-f', 'bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b',
                         '--merge-output-format', 'mp4', '--download-sections', f'*{start}-{end}', '--force-keyframes-at-cuts', '--ffmpeg-location', ff,
                         '-o', out, '--force-overwrites', 'https://www.youtube.com/watch?v=' + vid], capture_output=True, text=True, timeout=600, creationflags=X.NOFLAGS)
-    ok = os.path.exists(out) and os.path.getsize(out) > 100000
+        except subprocess.TimeoutExpired: return subprocess.CompletedProcess([], 1, '', 'it took more than 10 minutes')
+    have = lambda p: p.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 100000   # an older clip still in the folder is not this download
+    p = get(); ok = have(p); err = ((p.stderr or '').strip().splitlines() or [''])[-1]
+    if not ok and not _GONE.search(err) and 'more than 10 minutes' not in err:   # YouTube changes and the downloader needs its update: update it and try once more
+        log('updating the video downloader and trying again')
+        try: subprocess.run([yd, '-U'], capture_output=True, timeout=120, creationflags=X.NOFLAGS)
+        except Exception: pass
+        p = get(); ok = have(p); err = ((p.stderr or '').strip().splitlines() or [''])[-1]
     with open(os.path.join(d, 'about this sample.txt'), 'w', encoding='utf-8') as f:
         f.write(f"{lead.get('title')}\nVideo: https://www.youtube.com/watch?v={vid}&t={start}s\nClip: {start // 60}:{start % 60:02d} to {end // 60}:{end % 60:02d} ({why})\n"
-                f"Edit 15-20 seconds of this into your best work, then reply in the same Gmail thread.\n\nTranscript:\n{lead.get('transcript') or '(not available)'}\n")
-    if not ok: return {'error': 'YouTube blocked the download for this video (' + ((p.stderr or '').strip().splitlines() or [''])[-1][:160] + '). The folder has the link and timestamp.', 'folder': d}
+                f"Edit 15-20 seconds of this into your best work, then reply in the same Gmail thread.\n" + (f"What to do: {X.trial_plan(X.winner_fields(lead))}\n" if pr else '') + f"\nTranscript:\n{lead.get('transcript') or '(not available)'}\n")
+    if not ok: __import__('logging').getLogger('sr').warning('clip: %s', err[:300])
+    if not ok: return {'error': ('That video is private, removed or members-only now' if _GONE.search(err) else 'YouTube is asking this PC to prove it is not a bot. Try again in an hour' if 'not a bot' in err else 'YouTube refused the download just now. Try again in a few minutes') + '. The folder that opened has the link and the timestamp.', 'folder': d}
     return {'ok': True, 'folder': d, 'file': out, 'start': start, 'why': why}
 
 
@@ -627,8 +840,16 @@ TZ = {'US': -5, 'CA': -5, 'MX': -6, 'BR': -3, 'AR': -3, 'GB': 0, 'UK': 0, 'IE': 
       'ID': 7, 'MY': 8, 'SG': 8, 'PH': 8, 'HK': 8, 'CN': 8, 'TW': 8, 'JP': 9, 'KR': 9, 'AU': 10, 'NZ': 12}
 
 
+_DST_N = {'US', 'CA', 'GB', 'UK', 'IE', 'PT', 'ES', 'FR', 'DE', 'NL', 'BE', 'IT', 'CH', 'AT', 'SE', 'NO', 'DK', 'PL', 'CZ', 'FI', 'GR', 'RO', 'IL'}
+def tz_of(lead, now=None):
+    cc = str((lead or {}).get('country') or '').upper(); now = now or datetime.now(timezone.utc); off = TZ.get(cc, -5)   # unknown: most of your leads are North American
+    summer = (4 <= now.month <= 10) if cc in _DST_N or cc not in TZ else (now.month >= 10 or now.month <= 3) if cc in ('AU', 'NZ') else False
+    return off + (1 if summer else 0)
+def awake_there(lead, now=None):
+    """a weekday between 7 AM and 8 PM their time"""
+    now = now or datetime.now(timezone.utc); t = now + timedelta(hours=tz_of(lead, now)); return t.weekday() < 5 and 7 <= t.hour < 20
 def their_morning(lead, hour=9):
-    off = TZ.get(str(lead.get('country') or '').upper(), -5)   # unknown: most of your leads are North American
+    off = tz_of(lead)
     now = datetime.now(timezone.utc); local = now + timedelta(hours=off)
     t = local.replace(hour=hour, minute=random.randint(0, 40), second=0, microsecond=0)
     if t <= local + timedelta(minutes=10): t += timedelta(days=1)
@@ -640,32 +861,60 @@ def queue():
     return list(C.load_settings().get('send_queue') or [])
 
 
+_QLK = threading.RLock()   # the send queue is changed from the Gmail check, clicks and the 30 s sender: one at a time
 def schedule(cid, draft_id, at):
+  with _QLK:
     S = C.load_settings(); q = [x for x in (S.get('send_queue') or []) if x['cid'] != cid]
     q.append({'cid': cid, 'draft_id': draft_id, 'at': at.isoformat()}); S['send_queue'] = q; C.save_settings(S)
 
 
 def unschedule(cid):
-    S = C.load_settings(); S['send_queue'] = [x for x in (S.get('send_queue') or []) if x['cid'] != cid]; C.save_settings(S)
+  with _QLK:
+    S = C.load_settings(); q = S.get('send_queue') or []; S['send_queue'] = [x for x in q if x['cid'] != cid]
+    if len(S['send_queue']) < len(q): C.save_settings(S)
 
 
-def send_due():
+def send_due(limit=2):
     """called every 30 s by the app: sends drafts whose time has come (only while the app is open)"""
     import sr_compose as X
-    S = C.load_settings(); q = S.get('send_queue') or []; now = datetime.now(timezone.utc); sent, keep, errs = [], [], []
-    for x in q:
+    S = C.load_settings(); q = S.get('send_queue') or []; now = datetime.now(timezone.utc); sent, keep, errs, done, moved, tries, stopped, names = [], [], [], set(), [], {}, [], []
+    for x in sorted(q, key=lambda x: x.get('tries') or 0):   # one that keeps failing goes to the back: two bad ones used to hold up every other timed email
         if _dt(x['at']) and _dt(x['at']) <= now:
             ld = next((l for l in C.leads_ro() if l.get('channel_id') == x['cid']), {}) or {}
-            if ld.get('status') in ('replied', 'pitched', 'meeting', 'client', 'no_answer', 'bounced', 'not_interested'):
-                continue   # they answered (or it ended) since this was timed: drop it, leave the draft for you
+            if ld.get('status') not in ('drafted', 'contacted', 'followup'):
+                done.add((x['cid'], x['draft_id'])); continue   # they answered, or you skipped / deleted / took them back since this was timed: drop it, the draft stays in Gmail
+            if now - _dt(x['at']) > timedelta(minutes=90) and not awake_there(ld, now) and not x.get('moved'):   # SwipeReach was closed at 9 AM their time: not in the middle of their night, but once their next morning (after one move it goes out whenever the app is open)
+                moved.append(dict(x, at=their_morning(ld).isoformat(), moved=True)); continue
+            if len(sent) + len(errs) >= limit: keep.append(x); continue   # 30 at once in the same second looks like a mass mailing: 2 every 30 seconds
+            if ld.get('status') in ('contacted', 'followup'):   # a timed follow-up: not to someone who answered in a new email
+                try: el = X.elsewhere(ld)
+                except Exception: el = None
+                if el: X._EL.pop(x['cid'], None); done.add((x['cid'], x['draft_id'])); continue   # the Gmail check moves them to Replied
             try:
-                X.gmail().users().drafts().send(userId='me', body={'id': x['draft_id']}).execute(); sent.append(x['cid'])
+                X.gmail().users().drafts().send(userId='me', body={'id': x['draft_id']}).execute(); sent.append(x['cid']); names.append(ld.get('title') or ''); done.add((x['cid'], x['draft_id']))
             except Exception as e:
-                if 'notFound' in str(e) or '404' in str(e): sent.append(x['cid'])   # you sent or deleted it yourself
-                else: errs.append(str(e)[:200]); keep.append(x)
+                if 'notFound' in str(e) or '404' in str(e): done.add((x['cid'], x['draft_id']))   # you sent or deleted it yourself: the Gmail check says which
+                else:
+                    k = (x['cid'], x['draft_id']); bad = bool(re.search(r'(?i)HttpError 400|invalid to header|recipient address', str(e))); errs.append(str(e)[:200]); tries[k] = (x.get('tries') or 0) + 1
+                    if bad and tries[k] >= 3: done.add(k); tries.pop(k); stopped.append({'cid': x['cid'], 'title': ld.get('title') or '', 'error': str(e)[:200]})   # Gmail refuses this one for good: stop and say so
+                    else: keep.append(x)
         else: keep.append(x)
-    if len(keep) != len(q): S = C.load_settings(); S['send_queue'] = keep; C.save_settings(S)
-    return {'sent': sent, 'errors': errs}
+    if done:   # take out only what was handled here: a reply (unschedule) or a new timing made during the sends stays as it is now
+        with _QLK: S = C.load_settings(); S['send_queue'] = [x for x in (S.get('send_queue') or []) if (x['cid'], x['draft_id']) not in done]; C.save_settings(S)
+    if tries:
+        with _QLK: S = C.load_settings(); S['send_queue'] = [dict(x, tries=tries[(x['cid'], x['draft_id'])]) if (x['cid'], x['draft_id']) in tries else x for x in (S.get('send_queue') or [])]; C.save_settings(S)
+    if stopped:   # it is an ordinary draft again: Follow-ups says "send it"
+        ids = {x['cid'] for x in stopped}
+        C.mutate(lambda L: [l['outreach'].pop('fu_at', None) for l in L if l.get('channel_id') in ids and l.get('outreach')] and None)
+    if moved:
+        with _QLK:
+            S = C.load_settings(); mv = {(x['cid'], x['draft_id']): x for x in moved}; S['send_queue'] = [mv.get((x['cid'], x['draft_id']), x) for x in (S.get('send_queue') or [])]; C.save_settings(S)
+        def f(L):   # the Follow-ups page shows the new time
+            for l in L:
+                for (c, _), x in mv.items():
+                    if l.get('channel_id') == c and (l.get('outreach') or {}).get('fu_at'): l['outreach']['fu_at'] = x['at']
+        C.mutate(f)
+    return {'sent': sent, 'names': names, 'errors': errs, 'moved': len(moved), 'stopped': stopped}
 
 
 # =====================================================================================================
@@ -676,15 +925,22 @@ def _size(s):
     return '<10k' if s < 10000 else '10-50k' if s < 50000 else '50-150k' if s < 150000 else '150k+'
 
 
+EARLY = ('new', 'drafted', 'contacted', 'followup')
+def wrote_back(l):
+    """they answered at some point. "No thanks" is an answer too: those counted as never replied. Put back to an earlier step = it was a wrong click"""
+    s = l.get('status') or 'new'
+    return s in REPLIED or s not in EARLY and bool(l.get('replied_at') or any(h.get('status') in REPLIED for h in l.get('history') or []))
+
+
 def insights(min_n=3):
-    sent = [l for l in C.leads_ro() if (l.get('outreach') or {}).get('sent_at')]
+    sent = [l for l in C.leads_ro() if (l.get('outreach') or {}).get('sent_at') and l.get('status') != 'bounced']   # an email that came back never got a chance: same as the Pipeline numbers
     def table(key):
         g = {}
         for l in sent:
-            k = key(l) or '?'; a = g.setdefault(k, [0, 0]); a[0] += 1; a[1] += l.get('status') in REPLIED
+            k = key(l) or '?'; a = g.setdefault(k, [0, 0]); a[0] += 1; a[1] += wrote_back(l)
         rows = [{'k': k, 'sent': a[0], 'replied': a[1], 'rate': round(100 * a[1] / a[0])} for k, a in g.items() if a[0] >= min_n]
         return sorted(rows, key=lambda r: (-r['rate'], -r['sent']))
-    return {'sent': len(sent), 'replied': sum(1 for l in sent if l.get('status') in REPLIED),
+    return {'sent': len(sent), 'replied': sum(1 for l in sent if wrote_back(l)),
             'niche': table(lambda l: l.get('niche')), 'size': table(lambda l: _size(l.get('subs'))), 'country': table(lambda l: (l.get('country') or '?').upper()),
             'style': table(lambda l: (l.get('outreach') or {}).get('style')), 'subject': table(lambda l: ((l.get('outreach') or {}).get('subject') or '').lower()[:60]),
             'type': table(lambda l: 'Creator' if l.get('mode') == 'creators' else 'Business')}
@@ -728,11 +984,15 @@ def _is_short(vid):
     except urllib.error.HTTPError as e: v = False if 300 <= e.code < 400 else None
     except Exception: v = None
     if v is not None: _SHORT[vid] = v
-    return bool(v)
+    return v   # None = YouTube didn't answer
 def _newest_long(cid):
-    E = _rss(cid)
-    for e in E[:4]:   # their newest real video (Shorts skipped): that's what the compliment is about
-        if not _is_short(e['video_id']): return e
+    E = _rss(cid); known = ((C._index().get(cid) or {}).get('latest_video') or {}).get('video_id')
+    for e in E:   # their newest real video (Shorts skipped): that's what the compliment is about. All 15, not 4: someone who posts a Short a day hid their new long video, and the email called an older one "your newest one"
+        if str(e.get('views')) == '0': continue   # a scheduled live / premiere that hasn't happened yet (Dec 18 log: 'This live event will begin in 36 hours', so no picture for the email)
+        if e['video_id'] == known: return e   # nothing newer than what we have
+        s = _is_short(e['video_id'])
+        if s is None: raise RuntimeError('YouTube did not answer')   # don't guess: a Short must not become "your newest one"
+        if not s: return e
     return None
 def freshen(cids, workers=12):
     """check these channels' newest video; leads whose newest video changed get it as their 'latest video'"""
@@ -742,7 +1002,8 @@ def freshen(cids, workers=12):
         try: _FRESH[c] = (time.time(), _newest_long(c))
         except Exception: _FRESH[c] = (time.time(), (_FRESH.get(c) or (0, None))[1])
     with ThreadPoolExecutor(workers) as ex: list(ex.map(one, todo))
-    upd = {c: _FRESH[c][1] for c in cids if _FRESH.get(c) and _FRESH[c][1]}
+    idx = C._index(); cur = lambda c: ((idx.get(c) or {}).get('latest_video') or {}).get('video_id')
+    upd = {c: _FRESH[c][1] for c in cids if _FRESH.get(c) and _FRESH[c][1] and _FRESH[c][1]['video_id'] != cur(c)}   # nothing new = don't go through the whole list (this runs on every lead you open)
     if not upd: return 0
     def f(L):
         n = 0
@@ -752,12 +1013,20 @@ def freshen(cids, workers=12):
             lv = l.get('latest_video') or {}
             if lv.get('video_id') == e['video_id']: continue
             old = _dt(lv.get('published_raw') or lv.get('published')); new = _dt(e['published_raw'])
-            if old and new and new <= old: continue
+            if old and new and new <= old and str(lv.get('views')) != '0': continue   # an upcoming live saved earlier is always replaced by a real video
             l['latest_video'] = {'video_id': e['video_id'], 'title': e['title'], 'url': 'https://www.youtube.com/watch?v=' + e['video_id'], 'thumbnail': e['thumbnail'],
                                  'published': e['published_raw'][:10], 'published_raw': e['published_raw'], 'views': e['views'], 'duration': ''}
             n += 1
         return n
     return C.mutate(f)
+def newer_than_email(l):
+    """their newest video when it came out AFTER this email was written about another one ('your newest one' would be wrong), else None"""
+    import sr_compose as X
+    W = X.winner_fields(l); lv = l.get('latest_video') or {}; new = lv.get('video_id')
+    if not W or W.get('skip') or not new or not W.get('recent_id') or W['recent_id'] == new: return None
+    if (l.get('note_w') or {}).get('mode') != 'note' and new in [v.get('id') for v in ((l.get('research') or {}).get('videos') or [])]: return None   # known when it was written: it picked another recent one on purpose
+    if new in ((l.get('research') or {}).get('lives') or []): return None   # a live stream: the email is about their newest edited video
+    return lv
 def freshen_bg(cids):
     if _FRESH_RUN[0]: return
     _FRESH_RUN[0] = True
@@ -770,17 +1039,23 @@ _ROLE_COLD = re.compile(r'^(info|support|sales|admin|office|help|enquiries|inqui
 _ROLE_OK = re.compile(r'^(contact|hello|hi|team|business|partnerships?|collabs?|booking|management|media|press|marketing)\b')   # usually the creator's own business inbox
 def today(n=None, wait=False):
     w = warmup(); goal = int(((C.load_settings().get('ui') or {}).get('goal')) or 30)
+    if not w.get('on'): w = dict(w, sent_today=sent_today(True))   # 30 automatic follow-ups are not 30 new people
     n = n or (w['left'] if w.get('on') else max(0, goal - w['sent_today'])) or 0
     boost = niche_boost(); picks = []
     for l in C.leads_ro():
         if l.get('status', 'new') != 'new' or not l.get('email') or (l.get('email_check') or {}).get('ok') is False: continue
-        if l.get('tier') not in ('HIGH', 'MEDIUM'): continue
+        if l.get('tier') not in ('HIGH', 'MEDIUM') or l.get('niche') in C.SKIP_NICHES or l.get('niche') in ('investing', 'affiliate marketing', 'cars', 'motorcycles', 'military'): continue   # kinds of channels you skip: never on the list for today
         r = ' '.join(l.get('reasons') or []); sig = [s[0] for s in (l.get('signals') or [])]
         pts = float(l.get('score') or 0); why = []
+        mv = l.get('median_views') or 0   # real views first: "their editor left" put channels with 90 views a video at the top
+        if mv and not (l.get('draft') or {}).get('body'): pts -= 90 if mv < 1000 else 30 if mv < 2500 else 12 if mv < 5000 else 0
+        if (l.get('draft') or {}).get('body'): pts += 45; why.append('email already written: read it and send')   # finished work first
+        elif l.get('skip_reason'): pts -= 30
         if 'editor_left' in sig or 'not in the latest videos' in r: pts += 25; why.append('their editor seems to have left')
         if 'slowing' in sig or 'may be overwhelmed' in r: pts += 10; why.append('uploads slowing down')
-        if (l.get('growth_x') or 0) >= 1.6: pts += 8; why.append(f"recent video at {l['growth_x']}x usual views")
-        if 'pays_editor' in sig or 'credits an editor' in r: pts += 6; why.append('already pays an editor')
+        if (l.get('growth_x') or 0) >= 1.6: pts += 8; why.append(f"recent video at {l['growth_x']}x usual views" if l['growth_x'] <= 20 else 'recent video far above their usual views')
+        if 'pays_editor' in sig or 'credits an editor' in r: pts += 6
+        if ('pays_editor' in sig or 'credits an editor' in r) and 'their editor seems to have left' not in why: why.append('already pays an editor')
         if (l.get('fresh') or {}).get('why'): pts += 9; why.append('just started ' + l['fresh']['why'])
         if (l.get('email_check') or {}).get('ok') is True: pts += 3
         if is_agency(l.get('email')): pts -= 12; why.append('agency email (may not reach them)')
@@ -801,6 +1076,7 @@ def today(n=None, wait=False):
         l = idx.get(cid) or {}; lv = l.get('latest_video') or {}; d = _dt(lv.get('published_raw') or lv.get('published'))
         if d:
             age = (now - d).total_seconds() / 86400
+            if age <= 7 and 'uploads slowing down' in why: pts -= 10; why = [w for w in why if w != 'uploads slowing down']   # they just posted
             if age <= 2: pts += 30; why = ['new video ' + ('today' if age < 1 else 'yesterday') + ': email while it is fresh'] + why
             elif age <= 4: pts += 15; why = [f'new video {int(age)} days ago'] + why
             elif age <= 7: pts += 6; why = ['posted this week'] + why
@@ -843,31 +1119,62 @@ def dm_done(cid):
 # =====================================================================================================
 # 20, 21) SAMPLES + TESTIMONIALS for the email
 # =====================================================================================================
+_URL = re.compile(r'(?i)^(?:https?://\S+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?)$')
+_SMALL = {'and', 'or', 'the', 'of', 'for', 'a', 'an', 'in', 'to', 'my', 'with', 'videos', 'video', 'channel', 'channels', 'youtube'}
+
+
+def read_line(key, ln):
+    """one line of the Samples / Testimonials box -> [niche words, link or quote, who], or a text that says what is missing.
+    Forgiving: a link alone works for every niche, and it doesn't matter which side of the | the link is on"""
+    parts = [p.strip() for p in ln.split('|')]
+    if key == 'samples':
+        k = next((i for i, p in enumerate(parts) if _URL.match(p)), None)
+        if k is None:
+            m = re.search(r'https?://[^\s|]+', ln)   # "golf https://youtu.be/x", without the |
+            if not m: return 'no link in this line, so it is not used'
+            return [re.sub(r'[\s|,:-]+$', '', ln[:m.start()]).strip(), m.group(0).rstrip(',;')]
+        url = parts[k] if re.match(r'(?i)https?://', parts[k]) else 'https://' + parts[k]
+        return [' '.join(p for i, p in enumerate(parts) if i != k and p), url]
+    if len(parts) == 1: parts = [''] + parts
+    parts[1] = parts[1].strip('"\u201c\u201d ')
+    return parts if parts[1] else 'nothing between the | signs, so it is not used'
+
+
 def _lines(key):
-    out = []
-    for ln in (C.load_settings().get(key) or '').splitlines():
-        parts = [p.strip() for p in ln.split('|')]
-        if len(parts) >= 2 and parts[1]: out.append(parts)
+    rows = [read_line(key, ln) for ln in (C.load_settings().get(key) or '').splitlines() if ln.strip()]
+    return [r for r in rows if isinstance(r, list)]
+
+
+def lists_check(samples, testimonials):
+    """how each line was understood, shown under the boxes in Setup"""
+    out = {}
+    for key, text in (('samples', samples), ('testimonials', testimonials)):
+        rows = [read_line(key, ln) for ln in (text or '').splitlines() if ln.strip()]
+        out[key] = [{'ok': True, 'niche': r[0], 'text': r[1], 'who': r[2] if len(r) > 2 else ''} if isinstance(r, list) else {'ok': False, 'why': r} for r in rows]
     return out
 
 
 def _match(rows, lead):
-    t = ' '.join(str(lead.get(k) or '') for k in ('niche', 'title', 'about')).lower()
+    """(row, does it really fit their niche). Their niche counts more than their name, and their name more than their About text"""
+    T = [(w, str(lead.get(k) or '').lower()) for k, w in (('niche', 9), ('title', 3), ('about', 1))]
     best = None
     for r in rows:
-        words = [w for w in re.split(r'[,\s]+', r[0].lower()) if w]
-        hit = sum(1 for w in words if w in t)
+        hit = 0
+        for w in {w for w in re.split(r'[,\s/&]+', r[0].lower()) if w and w not in _SMALL}:
+            rx = re.compile(r'(?<!\w)' + re.escape(w) + (r'' if len(w) >= 5 else r'(?:e?s|ing|ers?)?(?!\w)'))   # "art" is not in "started"
+            hit += next((p for p, t in T if rx.search(t)), 0)
         if hit and (not best or hit > best[0]): best = (hit, r)
-    return best[1] if best else (rows[0] if rows else None)
+    if best: return best[1], True
+    return next((r for r in rows if not r[0]), rows[0] if rows else None), False
 
 
 def sample_for(lead):
-    r = _match(_lines('samples'), lead)
-    return {'line': f"Here's a recent edit of mine in a similar style: {r[1]}", 'url': r[1], 'label': r[0]} if r else None
+    r, fits = _match(_lines('samples'), lead)
+    return {'line': f"Here's a recent edit of mine{' in a similar style' if fits else ''}: {r[1]}", 'url': r[1], 'label': r[0] or 'any niche'} if r else None
 
 
 def proof_for(lead):
-    r = _match(_lines('testimonials'), lead)
+    r, _ = _match(_lines('testimonials'), lead)
     if not r: return None
     who = f' ({r[2]})' if len(r) > 2 and r[2] else ''
     return {'line': f'One of the creators I edit for said: "{r[1]}"{who}'}
@@ -912,8 +1219,11 @@ def editor_leads():
         for r in l.get('reasons') or []:
             m = _ED_RX.search(str(r))
             if not m: continue
-            for name in [x.strip(' .,:-') for x in m.group(1).split(',') if x.strip(' .,:-')]:
-                e = ed.setdefault(name.lower(), {'name': name, 'channels': [], 'subs': 0})
+            names = [x for x in (C._ED_TAIL.sub('', x.strip(' .,:-')) for x in m.group(1).split(',')) if C.real_editor(x, l.get('title'))]
+            names = [x for x in names if not any(y != x and y.lower().startswith(x.lower()) for y in names)]   # "Phill De" next to "Phill Deacon": the cut-off one goes
+            for name in names:
+                plain = name[0] != '@' and ' ' not in name and name.istitle()   # just "Ryan": two channels with a Ryan are two people
+                e = ed.setdefault(name.lower() + (' ' + l['channel_id'] if plain else ''), {'name': name, 'channels': [], 'subs': 0})
                 if any(c['cid'] == l['channel_id'] for c in e['channels']): continue
                 e['channels'].append({'cid': l['channel_id'], 'title': l.get('title') or '', 'subs': int(l.get('subs') or 0), 'video': (l.get('latest_video') or {}).get('title') or ''})
                 e['subs'] += int(l.get('subs') or 0)
@@ -922,7 +1232,7 @@ def editor_leads():
     for k, e in ed.items():
         h = e['name'] if e['name'].startswith('@') else ''
         e['url'] = ('https://www.youtube.com/' + h) if h else ('https://www.google.com/search?q=' + urllib.parse.quote(f'"{e["name"]}" video editor'))
-        e['contacted'] = done.get(k, '')
+        e['contacted'] = done.get(e['name'].lower(), '')
         top = max(e['channels'], key=lambda c: c['subs'])
         first = '' if h else e['name'].split()[0]
         vid = re.split(r'\s[|\-–—:]\s|\(|\[', top['video'] or '')[0].strip()
@@ -930,7 +1240,8 @@ def editor_leads():
                         "I'm a long-form editor too. If you ever get swamped, I'm happy to take the boring parts off your plate (syncing, pulling clips, a first assembly) "
                         "so you can focus on the fun stuff. Happy to do a small one free so you can see how I work.")
         out.append(e)
-    out.sort(key=lambda e: (bool(e['contacted']), -len(e['channels']), -e['subs']))
+    easy = lambda e: 0 if e['name'][0] == '@' else 1 if ' ' in e['name'] else 2   # one click to their channel first, a bare first name (hard to find) last
+    out.sort(key=lambda e: (bool(e['contacted']), easy(e), -len(e['channels']), -e['subs']))
     return out
 
 def editor_contacted(name, on=True):
@@ -967,7 +1278,11 @@ def weekly(days=7):
     hit = lambda l, sts, f: any(h.get('status') in sts and f(h.get('t')) for h in (l.get('history') or []))
     sent = sum(1 for l in L if ins((l.get('outreach') or {}).get('sent_at')))
     fus = sum(1 for l in L for t in ((l.get('outreach') or {}).get('followups') or []) if ins(t))
-    rep = [l for l in L if any(h.get('status') in REPLIED and ins(h.get('t')) for h in (l.get('history') or []))]
+    def first(l):   # when they first wrote back. Sending your price or booking a call a week later isn't a second reply. replied_at: replies found in Gmail (not always in the history)
+        t = [d for d in map(_dt, [l.get('replied_at')] + [h.get('t') for h in l.get('history') or [] if h.get('status') in REPLIED]) if d]
+        return min(t).isoformat() if t else None
+    got = lambda l, f: wrote_back(l) and f(first(l))
+    rep = [l for l in L if got(l, ins)]
     added = sum(1 for l in L if ins(l.get('added')))
     niches = {}
     for l in rep: niches[l.get('niche') or '?'] = niches.get(l.get('niche') or '?', 0) + 1
@@ -975,14 +1290,14 @@ def weekly(days=7):
     except Exception: top = []
     # scoreboard: this week vs last week, closes, and which email style gets replies (all time: a style needs volume to judge)
     sent_p = sum(1 for l in L if prev((l.get('outreach') or {}).get('sent_at')))
-    rep_p = sum(1 for l in L if hit(l, REPLIED, prev))
-    closes = [l.get('title') for l in L if hit(l, ('client', 'won'), ins)]
-    pitched = sum(1 for l in L if hit(l, ('pitched', 'meeting'), ins))
+    rep_p = sum(1 for l in L if got(l, prev))
+    closes = [l.get('title') for l in L if l.get('status') in ('client', 'won') and hit(l, ('client', 'won'), ins)]
+    pitched = sum(1 for l in L if l.get('status') in ('pitched', 'client', 'won', 'denied', 'no_answer') and hit(l, ('pitched',), ins))
     st = {}
     for l in L:
         o = l.get('outreach') or {}
-        if not o.get('sent_at') or not o.get('style'): continue
-        a = st.setdefault(o['style'], [0, 0, 0]); a[0] += 1; a[1] += l.get('status') in REPLIED; a[2] += l.get('status') in ('client', 'won')
+        if not o.get('sent_at') or not o.get('style') or l.get('status') == 'bounced': continue
+        a = st.setdefault(o['style'], [0, 0, 0]); a[0] += 1; a[1] += wrote_back(l); a[2] += l.get('status') in ('client', 'won')
     styles = sorted(({'k': k, 'sent': a[0], 'replied': a[1], 'clients': a[2], 'rate': round(100 * a[1] / a[0])} for k, a in st.items()), key=lambda r: (-r['rate'], -r['sent']))
     judged = [r for r in styles if r['sent'] >= 5]
     week_st = {}
