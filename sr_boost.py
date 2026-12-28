@@ -1,10 +1,11 @@
 """SwipeReach boosters: more emails, safer sending, warmer leads, faster replies, and what's working.
 Everything here is extra: if any piece fails, the rest of the app carries on as before."""
-import json, os, re, time, threading, urllib.request, urllib.parse, random, string
+import copy, heapq, json, os, re, time, threading, urllib.request, urllib.parse, random, string
 from datetime import datetime, timedelta, timezone
 
 import sr_core as C
 
+import logging; log = logging.getLogger("sr")
 UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36'}
 REPLIED = ('replied', 'pitched', 'meeting', 'client', 'won')
 
@@ -65,6 +66,119 @@ def _best(cands, lead):
     return sorted(cands, key=key)[0]
 
 
+# ---- their own website, read like a visitor: home, then the pages it calls contact / about / meet ... (26 Dec). Only what a visitor can see: no scripts, no hidden or protected addresses, no guesses
+_SITE_PAGE = re.compile(r"(?i)contact|about|impressum|imprint|kontakt|\bmeet\b|story|who-?(?:we|i)|\bbio\b|work-?with|get-?in-?touch|connect|\bteam\b|coach|founder|instructor")
+_NOT_PAGE = re.compile(r"(?i)\.(?:pdf|jpe?g|png|zip|mp4)$|/(?:blog|product|cart|checkout|login|account|tag|category|collections?|news|events?|shop)/|^(?:mailto|tel|javascript|#)|privacy|terms|cookie")
+_LOW_BOX = re.compile(r"(?i)^(?:orders?|returns?|billing|accounts?|careers?|jobs?|hr|recruit\w*|wholesale|donat\w*|invoices?|refunds?|affiliates?|wedding\w*|store|shop|legal|data|dpo)@")
+_BOILER = re.compile(r"(?i)@(?:mysite|yoursite|yourdomain|yourcompany|company|mail|mailservice|site|website|business|address|test|abc|demo|acme|sample|domainname|mydomain|gmail\.co|.*\.(?:local|png|jpg))\.|^(?:mymail|yourmail|youremail|your\.?name|name|firstname|jane\.?doe|johnsmith|janesmith|you|me)@")
+_SITES = {}; _ROB = {}
+def _robots(base):
+    """may a visitor's program read this site? (robots.txt)"""
+    if base not in _ROB:
+        import urllib.robotparser as RP
+        r = RP.RobotFileParser()
+        try: r.parse(_get(base + '/robots.txt', timeout=6, limit=60000).splitlines())
+        except Exception: r = None   # none, or no answer: allowed
+        _ROB[base] = r
+    return _ROB[base]
+def _html(url, timeout=8):
+    """(where it ended up, page) for a web page, ('', '') for anything else"""
+    r = urllib.request.urlopen(urllib.request.Request(url, headers=dict(UA, **{'Accept-Language': 'en-US,en;q=0.9', 'Accept': 'text/html,*/*;q=0.5'})), timeout=timeout)
+    if 'html' not in (r.headers.get('Content-Type') or 'html'): return '', ''
+    return r.geturl(), r.read(900000).decode('utf-8', 'ignore')
+def _visible(page):
+    """what a visitor reads, with the mailto: addresses kept"""
+    import html as H
+    p = re.sub(r'(?is)<(script|style|noscript|template|svg)\b.*?</\1>|<!--.*?-->', ' ', page)
+    p = re.sub(r'(?i)<a\b[^>]*?href=["\']mailto:([^"\'?]+)[^>]*>', lambda m: ' ' + urllib.parse.unquote(m.group(1)) + ' ', p)
+    return re.sub(r'[ \t\r\f]+', ' ', H.unescape(re.sub(r'(?s)<[^>]+>', ' ', re.sub(r'(?i)<(?:br|/p|/div|/h\d|/li|/section)[^>]*>', '\n', p))))
+def read_site(url, pages=5):
+    """{'dom', 'text': {page: what a visitor reads}, 'links': links out, 'html': home page} of one website, once per run"""
+    m = re.match(r'https?://[^/\s?#]+', url or '')
+    if not m: return None
+    base = m.group(0); key = re.sub(r'^https?://(www\.)?', '', base).lower()
+    if key in _SITES: return _SITES[key]
+    while len(_SITES) > 80: _SITES.pop(next(iter(_SITES)), None)   # whole pages: not kept for ever
+    out = _SITES[key] = {'dom': key, 'text': {}, 'links': [], 'html': '', 'contact': set()}; rb = _robots(base); ok = lambda u: rb is None or rb.can_fetch('*', u)
+    todo = [base + '/'] + ([url.split('#')[0]] if len(url.split('?')[0].rstrip('/')) > len(base) else [])
+    while todo and len(out['text']) < pages:
+        u = todo.pop(0)
+        if u in out['text'] or not ok(u): continue
+        try: end, page = _html(u)
+        except Exception as e:
+            if not out['text'] and not isinstance(e, urllib.error.HTTPError): break   # down, or your antivirus blocks it: leave it alone
+            continue
+        if not page or re.search(r'(?i)bitdefender|blocked this page', page[:20000]): break
+        host = re.sub(r'^https?://(www\.)?', '', end).split('/')[0].lower()
+        if not out['text']: out['dom'] = host; base = re.match(r'https?://[^/?#]+', end).group(0)
+        elif host != out['dom']: continue
+        out['text'][u] = _visible(page)[:120000]; deep = u.rstrip('/') != re.match(r'https?://[^/?#]+', u).group(0) and u == url.split('#')[0]   # the one page they linked to: on a course platform or a sponsor's site it names them, the rest doesn't
+        if deep: out['deep'] = u
+        else: out['html'] += page[:400000]
+        for h, t in re.findall(r'(?is)<a\b[^>]*?href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', page):
+            v = urllib.parse.urljoin(end, h.strip()).split('#')[0]; hv = re.sub(r'^https?://(www\.)?', '', v).split('/')[0].lower()
+            if hv != out['dom']: out['links'].append(v); continue
+            t = re.sub(r'<[^>]+>|\s+', ' ', t).strip()
+            if re.search(r'(?i)contact|kontakt|impressum|imprint|touch', v[len(base):] + ' ' + t[:40]): out['contact'].add(v)
+            if v not in todo and v not in out['text'] and not _NOT_PAGE.search(h) and not _NOT_PAGE.search(v[len(base):]) and _SITE_PAGE.search(v[len(base):] + ' ' + t[:40]): todo.append(v)
+        todo.sort(key=lambda x: 0 if re.search(r'(?i)contact|kontakt|touch', x) else 1 if re.search(r'(?i)impressum|imprint', x) else 2 if re.search(r'(?i)about|meet|story|bio', x) else 3)
+        time.sleep(0.6)
+    return out
+def is_theirs(S, lead):
+    """is this website really theirs? It carries their name, links back to their channel, or names the channel. A sponsor's site has an address too, but not theirs"""
+    sq = lambda x: re.sub(r'[^a-z0-9]', '', C.plain(x)); root = sq(S['dom'].rsplit('.', 1)[0]); T = sq(re.sub(r'(?i)\b(official|channel|tv|the|llc|inc)\b', '', lead.get('title') or '')); H = sq(str(lead.get('handle') or '').lstrip('@')); h = S['html'].lower()
+    if len(root) >= 5 and (T and (root in T or T in root and len(T) >= 5) or H and (root in H or H in root and len(H) >= 5)): return 'same name'
+    if str(lead.get('channel_id') or '-').lower() in h or H and re.search(r'youtube\.com/(?:@|c/|user/)?' + re.escape(str(lead.get('handle')).lstrip('@').lower()) + r'(?![\w-])', h): return 'links to their channel'
+    t = re.sub(r'\s+', ' ', lead.get('title') or '').strip().lower()
+    if len(t) >= 8 and ' ' in t and t in ' '.join(x for u, x in S['text'].items() if u != S.get('deep')).lower(): return 'names their channel'
+    return ''
+def site_links(lead, extra=()):
+    """(their own websites to try, their link pages), best first. extra = links from their channel page"""
+    X = [u if u.startswith('http') else 'https://' + u for u in extra]; txt = str(lead.get('about') or '') + '\n' + str(lead.get('contacts') or ''); txt = C._BARE_URL.sub(lambda m: ' https://' + m.group(0), re.sub(r'\S+@\S+', ' ', txt))
+    A = [lead.get('website') or ''] + X + [u.rstrip('.,)!;"\'') for u in URL.findall(txt)] + [u.rstrip('.,)!;"\'') for u in URL.findall(str(lead.get('video_snips') or ''))]; bio, own, seen = [], [], set()
+    for u in A:
+        if not u.startswith('http') or '@' in u.split('/')[2]: continue
+        if BIO.match(u):
+            if u not in bio: bio.append(u)
+            continue
+        d = re.sub(r'^https?://(www\.)?', '', u).split('/')[0].lower()
+        if d in seen or SOCIAL.search(u) or C.SOCIAL.search(u) or C.NOT_SITE.search(u) or C.PLATFORM_SITE.search(d) or re.search(r'(?i)(^|\.)(etsy|udemy|tidd|shorturl|calendly|google|notion|canva|zoom|eventbrite|teachable|skillest|whop|payhip|streamyard|linktw|ebay|walmart|aliexpress|temu|epidemicsound|artlist|tubebuddy|vidiq|squarespace|wix|shopify|hostinger|bluehost|nordvpn)\.', '.' + d): continue
+        seen.add(d); own.append(u)
+    return own, bio
+def deep_email(lead, extra=(), sites=4):
+    """a contact address they published on their own website or link page -> {'email', 'page' where a visitor sees it, 'why' the site is theirs, 'site', 'name' the owner gives there, 'name_src'}"""
+    own, bio = site_links(lead, extra); out = {}; tried = 0
+    for u in bio[:2]:
+        if not (_robots(re.match(r'https?://[^/]+', u).group(0)) is None or _robots(re.match(r'https?://[^/]+', u).group(0)).can_fetch('*', u)): continue
+        try: end, page = _html(u)
+        except Exception: continue
+        e = _best([x for x in emails_in(_visible(page)) if not _BOILER.search(x) and not _LOW_BOX.search(x)], lead)
+        if e: out = {'email': e, 'page': u, 'why': 'their own link page', 'site': ''}; break
+        more = site_links({'about': ' '.join(x for x in re.findall(r'href=["\'](https?://[^"\']+)', page))})[0]; own += [x for x in more if x not in own][:3]
+    for u in own[:sites + 2]:
+        if tried >= sites or out.get('email') and out.get('name'): break
+        S = read_site(u); tried += 1
+        if not S or not S['text']: continue
+        why = is_theirs(S, lead)
+        if not why or why == 'names their channel': continue   # a place they once worked with, or a guest page: 4 of 12 such addresses were somebody else's
+        out.setdefault('site', '') ; out['site'] = out['site'] or re.match(r'https?://[^/]+', u).group(0)
+        if not out.get('name') and why != 'names their channel':   # monday.com says "mastering monday" too, the people on it are customers
+            n, src = C.person_name(lead.get('title') or '', lead.get('about') or '', lead.get('email') or out.get('email') or '', out['site'], '\n'.join(S['text'].values()))
+            if n: out['name'], out['name_src'] = n, src
+        if not out.get('email'):
+            got = {}
+            for p, t in S['text'].items():
+                for e in emails_in(t):
+                    if e not in got and C.on_site(e, S['dom']) and not _BOILER.search(e) and not C.WEB_JUNK_EMAIL.search(e): got[e] = p
+            near = lambda e: any(w in re.sub(r'[^a-z0-9]', '', C.plain(e.split('@')[0])) for w in C._tok(C.plain((lead.get('title') or '') + ' ' + (lead.get('first_name') or out.get('name') or '') + ' ' + re.sub(r'[.-]', ' ', S['dom']))) if len(w) >= 4)
+            free = [e for e in got if C._FREEBOX.match(e.split('@')[1])]
+            for e in [e for e in free if not near(e) and got[e] not in S['contact'] and not (len(got) == 1 and got[e].rstrip('/').count('/') == 2)]: got.pop(e); free.remove(e)   # a partner's or a customer's mailbox on some page
+            if len(free) > 2: got = {e: p for e, p in got.items() if e not in free}   # a list of members or customers, not a contact address
+            e = _best([e for e in got if not _LOW_BOX.search(e)] or [], lead)
+            if e: out.update(email=e, page=got[e], why=why)
+    return out
+
+
 def find_email(lead, deep=True):
     """(email, where) or ('', '')"""
     text = ' '.join(str(lead.get(k) or '') for k in ('about', 'video_snips', 'contacts'))
@@ -97,6 +211,22 @@ def find_email(lead, deep=True):
                 e = _best([x for x in emails_in(_get(base + p)) if C.on_site(x, base.split('//')[1])], lead)
                 if e: return e, 'their website'
         except Exception: pass
+    if (lead.get('fit') or {}).get('k') == 'biz':   # a business owner: their contact and about pages, read properly
+        try: r = deep_email(lead)
+        except Exception as e: log.info('their website: %s', e); r = {}
+        if r.get('name') and not (lead.get('first_name') or '').strip(): _NAMES[lead.get('channel_id')] = (r['name'], r.get('name_src') or 'their website')
+        if r.get('email'): return r['email'], 'on ' + re.sub(r'^https?://(www\.)?', '', r['page'])[:80]
+    return '', ''
+_NAMES = {}   # first names seen while looking for an address, saved with it
+def site_name(lead):
+    """the owner's first name from their own website, ('', '') when it isn't clear"""
+    for u in site_links(lead)[0][:2]:
+        try:
+            S = read_site(u)
+            if S and S['text'] and is_theirs(S, lead) not in ('', 'names their channel'):
+                n, src = C.person_name(lead.get('title') or '', lead.get('about') or '', lead.get('email') or '', u, '\n'.join(S['text'].values()))
+                if n: return n, src
+        except Exception as e: log.info('name on their website: %s', e)
     return '', ''
 
 
@@ -110,7 +240,7 @@ def find_emails(progress=lambda d: None, stop=None, max_leads=None, pause=lambda
     _JOB.update(running=True, stop=False)
     try:
         cut = (_today() - timedelta(days=14)).isoformat()
-        todo = [l for l in C.leads_ro() if not l.get('email') and l.get('status', 'new') in ('new', 'skip') and (l.get('email_searched') or '') < cut]
+        todo = [l for l in C.leads_ro() if not l.get('email') and l.get('status', 'new') in ('new', 'skip') and ((l.get('email_searched') or '') < cut or (l.get('fit') or {}).get('k') == 'biz' and not l.get('site_read'))]   # site_read: once more for business owners, their contact pages are read since 177
         if max_leads: todo = todo[:max_leads]
         got, done, found, last = {}, [0], [0], [time.time()]
         def one(l):
@@ -135,16 +265,19 @@ def find_emails(progress=lambda d: None, stop=None, max_leads=None, pause=lambda
 
 def _apply(got):
     if not got: return
-    day = _today().isoformat()
+    day = _today().isoformat(); cks = {c: check_email(r[0]) for c, r in got.items() if r[0]}   # asks the internet: before the change, or every button waits for the answers
     def f(L):
         for x in L:
             r = got.get(x['channel_id'])
             if not r: continue
             x['email_searched'] = day
+            if (x.get('fit') or {}).get('k') == 'biz': x['site_read'] = day
+            nm = _NAMES.pop(x['channel_id'], None)
+            if nm and not (x.get('first_name') or '').strip(): x['first_name'] = nm[0]; x['name_guess'] = {'name': nm[0], 'conf': 3, 'src': nm[1]}
             if r[0] and not x.get('email'):
                 x['email'] = r[0]; x['email_src'] = r[1]; x['email_found_on'] = day
-                ck = check_email(r[0]); x['email_check'] = ck
-    C.mutate(f)
+                x['email_check'] = cks[x['channel_id']]
+    C.mutate(f, got)
 
 
 # =====================================================================================================
@@ -183,7 +316,7 @@ _AG = [None, set()]
 
 def agency_domains():
     """domains that several different creators use = a management agency (handles brand deals, rarely forwards editing offers)"""
-    L = C.leads_ro()
+    L = C._LIVE['L'] or C.leads_ro()   # asked once per lead: no look at the disk each time
     if _AG[0] is L: return _AG[1]
     cnt = {}
     for l in L:
@@ -239,7 +372,7 @@ def check_all(progress=lambda d: None):
     def f(L):
         for x in L:
             if x['channel_id'] in res: x['email_check'] = res[x['channel_id']]
-    C.mutate(f)
+    C.mutate(f, res)
     return {'checked': len(todo), 'bad': sum(1 for r in res.values() if r.get('ok') is False)}
 
 
@@ -249,16 +382,17 @@ def check_all(progress=lambda d: None):
 WARMUP = [0, 5, 10, 15, 20, 25]   # per day, by week (week 1 = normal emails only)
 
 
-def sent_today(first=False):
+def sent_today(first=False, drafts=True):
     """every cold email that left today (what the warm-up counts). first=True: only first emails, what the daily goal counts"""
     t = _today(); n = 0
-    for l in C.leads_ro():
+    for l in C.worked():
+        if l.get('test_of'): continue
         o = l.get('outreach') or {}
         for s in [o.get('sent_at')] + ([] if first else list(o.get('followups') or [])):
-            d = _dt(s)
+            d = _dt(s) if s else None
             if d and d.astimezone().date() == t: n += 1
-        d = _dt(o.get('draft_at'))
-        if l.get('status') == 'drafted' and d and d.astimezone().date() == t: n += 1   # opened today, about to be sent
+        d = _dt(o.get('draft_at')) if drafts and l.get('status') == 'drafted' else None
+        if d and d.astimezone().date() == t: n += 1   # opened today, about to be sent
     return n
 
 
@@ -530,7 +664,7 @@ def old_nudge(lead):
 def their_last_reply(lead):
     import sr_compose as X
     svc = X.gmail(); me = X._me(svc); o = lead.get('outreach') or {}
-    t = svc.users().threads().get(userId='me', id=o['thread_id'], format='full').execute()
+    t = svc.users().threads().get(userId='me', id=o['thread_id'], format='full').execute(); X.own_first(t)
     hdr = lambda m, k: next((h['value'] for h in m.get('payload', {}).get('headers', []) if h['name'] == k), '')
     theirs = [m for m in t['messages'] if 'DRAFT' not in m.get('labelIds', []) and not X.is_mine(m, me) and not X.is_auto(m)]
     if not theirs: return ''
@@ -582,6 +716,44 @@ _NO5 = re.compile(r"^\W*(yeah|yea|ya|oh|um+|eh|lol|haha)[\s,.]+(no|nah|nope)\b(?
 _YES5 = re.compile(r"^\W*(down|ya+|bet|sur|shure|yeh|ye|aight|alright|fine|cool|perfect|deal)\W*$|\b(can'?t|won'?t|wouldn'?t|couldn'?t|doesn'?t) hurt to (look|see|try|hear|take)\b|\b(i'?d|i would|we'?d|we would) be (totally |very |more than |definitely )?(open|down|up|happy|glad|willing) (to|for) (see|seeing|hear|hearing|look|looking|a look|take|taking|it|that)\b|\bworth a (look|try|shot)\b")
 _PRICE5 = re.compile(r"\b(fees?|(the|a|any) catch)\b[^.!]*\?|\bwhat'?s the catch\b|^\W*whats the catch\W*$")
 _THUMB = re.compile(r'[\s\W]*(\U0001F44D[\U0001F3FB-\U0001F3FF]?|:\+1:|\(y\))[\s\W]*')
+# ---- a clear no = never emailed again (Ritch's email promises it). "I edit them myself" or "maybe later" ends the follow-ups too, but isn't a clear no
+_CLEAR = re.compile(r"^\W*((hi|hey|hello|sorry|um+|lol|haha)( ritch)?\W+)?(no|nope|nah|naw|non|nein|nee)\W*$|\bno,? (thanks|thank you|thx|ty|gracias|grazie)\b|\bnon,? merci\b|\bn[ãa]o,? obrigad|\bnein,? danke|\b(thanks|thank you),? but no\b|\bnot (really |at all )?interested\b|\b(not|isn'?t|never) (really |a (good )?fit )?for (me|us)\b|"
+                    r"\bnot (a )?(good )?fit\b|\bunsubscribe\b|\bremove (me|us|my)\b|\btake (me|us) off\b|\b(please|just) stop\b(?! by)|\bstop (emailing|messaging|contacting|spamming|writing|this)\b|\b(don'?t|do not|never) (e-?mail|contact|message|write)\b|\bleave (me|us) alone\b|\b(fuck|piss|bugger|sod|back) off\b|\bget lost\b|\bgo away\b|"
+                    r"^\W*(this is )?(spam|a? ?scam)\W*$|\b(we|i)('ll| will)? pass\b|\b(respectfully|politely) (decline|pass)\b|\bto decline\b|\bno need\b(?! to\b)|\ball set\b|\b(hard|firm) no\b|\bit'?s a no\b|\bnot for me\b")
+def clear_no(reply):
+    r = (reply or '').lower().replace('\u2019', "'").strip()
+    return bool(_CLEAR.search(r)) and not _OPEN.search(r) and not re.search(r"\b(send (it|that|me|over)|show me|let me see|go ahead)\b", r)
+NO_MSG = "They said no, and your email promised to leave it there, so SwipeReach doesn't write to them again"
+_NOL = threading.Lock(); _NOS = [0.0, set()]
+def said_no(lead):
+    """this person said a clear no (to any lead with this address, also one that is deleted by now)"""
+    em = str((lead or {}).get('email') or '').strip().lower()
+    if (lead or {}).get('no_more'): return True
+    if not em or (lead or {}).get('test_of'): return False   # a test copy has your own address
+    if time.time() - _NOS[0] > 3:   # asked for every lead on today's list: one look every few seconds
+        _NOS[:] = [time.time(), set(C.load_settings().get('no_more') or []) | {str(l.get('email') or '').strip().lower() for l in C.worked() if l.get('status') == 'denied' and not l.get('test_of')}]
+    return em in _NOS[1]
+def never_again(lead, on=True):
+    """keep (or take back) a clear no: on the lead, and by address so a deleted or second lead can't bring them back"""
+    C.patch(lead['channel_id'], no_more=datetime.now(timezone.utc).isoformat()[:19] if on else None)
+    if on: unschedule(lead['channel_id'])
+    em = str(lead.get('email') or '').strip().lower(); _NOS[0] = 0.0
+    if not em or lead.get('test_of'): return
+    with _NOL:
+        S = C.load_settings(); N = [x for x in (S.get('no_more') or []) if x != em] + ([em] if on else []); S['no_more'] = N; C.save_settings(S)
+def last_fu(lead):
+    """what the newest follow-up they got was about: next | time | editor | bye, '' = none sent"""
+    o = lead.get('outreach') or {}; n = len(o.get('followups') or [])
+    return (o.get('fu_kinds') or {}).get(str(n - 1), '') if n else ''
+def bare_no(lead, reply):
+    """just "No" to "Do you do all the editing yourself?": most likely someone else edits, maybe a no to you. Nothing more goes out by itself and no answer is drafted: you read it"""
+    return last_fu(lead) == 'time' and bool(re.fullmatch(r"\W*(no|nope|nah|not all( of it)?)\W*", (reply or '').lower()))
+_WANTS = re.compile(r"\b(sure|send|show|see|(20|twenty)[- ]?sec\w*|version|love (that|it|to)|sounds|interested|go ahead|please|why not|curious|ok|okay)\b")
+def read_reply(lead, reply):
+    """kind_of, knowing what was asked. "Do you do all the editing yourself?" gets "yes, just me", "I do it all myself" or a bare "no": an answer, not a yes and not a no"""
+    k = kind_of(reply, (lead.get('outreach') or {}).get('style')); r = (reply or '').lower()
+    if last_fu(lead) == 'time' and (k == 'no' and (not clear_no(reply) or bare_no(lead, reply)) or k == 'sure' and not _WANTS.search(r)): return 'question'
+    return k
 def kind_of(reply, style=''):
     """_kind plus the thumbs up: the older emails said "not looking? just reply with a 👍"; "Want to see what I mean?" + 👍 is a yes"""
     r = (reply or '').lower().replace('\u2019', "'").strip()
@@ -645,7 +817,9 @@ def asked(reply):
 def plain_answer(lead, reply, kind, slots, which):
     """a short answer to what they asked, without Claude; None = the usual template fits"""
     import sr_compose as X
-    a = asked(reply); n = lead.get('first_name') or ''; hi = f"Hey{' ' + n if n else ''}! "; seen = bool(lead.get('sample_sent')) or lead.get('status') in ('pitched', 'client')
+    a = asked(reply); n = lead.get('first_name') or ''; hi = f"Hey{' ' + n if n else ''}! "
+    if kind == 'question' and not a and last_fu(lead) == 'time' and not lead.get('sample_sent') and not re.search(r'\?|\b(editor|team|husband|wife|assistant|agency)\b', reply or '', re.I): return "Makes sense, thanks for telling me! Want me to send you that 20 second version, so you can see how your next one could start?"   # "yes, it's just me"
+    seen = bool(lead.get('sample_sent')) or lead.get('status') in ('pitched', 'client')
     if kind == 'no' or not a or seen: return None
     offer = f"Want me to put together a quick 15-20 second version of {which} so you can see what I mean?"
     if (lead.get('outreach') or {}).get('style') == 'warm' or lead.get('mode') == 'manual': offer = "Happy to start with a quick trial on a short section if that makes it an easier call."   # they were hiring: no "your newest one"
@@ -665,14 +839,14 @@ def plain_answer(lead, reply, kind, slots, which):
 def reply_text(lead, reply, convo=None):
     """their reply -> your answer: Claude with your master doc when it can, otherwise your own short templates"""
     import sr_compose as X
-    k = kind_of(reply, (lead.get('outreach') or {}).get('style')); n = lead.get('first_name') or ''; p = price(lead)
+    k = read_reply(lead, reply); n = lead.get('first_name') or ''; p = price(lead)
     trial = lead.get('status') in ('pitched', 'meeting', 'client') or bool(lead.get('sample_sent'))   # they've seen the 15-20 s edit
     who = [w for w, _ in convo or []]; later = 'them' in who and 'you' in who[who.index('them'):]   # you answered them before: this is a conversation now, not the first yes
     busy = C.load_settings().get('have_client', True) is not False   # your Setup switch: the 'another creator' line only while it's true
     slots = call_slots(lead); ins = (lead.get('outreach') or {}).get('style') == 'insight'
     bz = "I'm editing for another creator right now, but I can fit yours in this week. " if busy else ''; W = X.winner_fields(lead)
     ev = emailed_video(lead); moved = ev is not lead.get('latest_video') and ev.get('title')   # they posted again since your email: "your newest one" would be another video
-    which = f'"{X._subj_title(ev["title"])}"' if moved else 'your newest one'
+    pt = W.get('mode') == 'point'; which = f"your {W['topic']} video" if pt and W.get('topic') else f'"{X._subj_title(ev["title"])}"' if (moved or pt) and ev.get('title') else 'your newest one'
     skip_ = {str(lead.get('email') or '').lower()}; ref = next((e for e in re.findall(r'[\w.+-]+@[\w-]+\.[\w.-]*\w', reply or '') if e.lower() not in skip_), '')   # "email my manager at ..."
     to_ = f", and I'll send it to {ref}" if ref and re.search(r'(?i)\b(?:to|at)\s+(?:me at\s+)?' + re.escape(ref), reply or '') else ''   # "send it to my manager at bob@..."
     call_ = re.search(r'(?i)\b(?:call|zoom|chat|meet|meeting)\b', reply or '') and re.search(r'(?i)\b(?:free|available|when|hop on|jump on|schedule|book|can we|could we|let\'?s|want to)\b', reply or '') and not re.search(r'(?i)\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|\btomorrow\b|\d ?(?:am|pm)\b', reply or '')   # they named a time: don't answer with other ones
@@ -696,7 +870,7 @@ def reply_text(lead, reply, convo=None):
                   "If they said sure, either say you'll send the edit in a day or two or ask what style they'd like. If they decline, be gracious in one or two lines. Answer what they actually asked first, in one plain sentence: who you are (Ritch, a long-form video editor), how you found them (came across the channel on YouTube), which part you meant. If they ask whether it's automated, just say who you are; never claim the email was typed by hand. Never make up a client, a result, a number or a link. If they send you to a manager without an address, ask for the best email.\n"
                   + (f"They asked for your work: include this link: {X.portfolio_link(lead)}\n" if asked(reply) == 'work' and X.portfolio_link(lead) else '')
                   + (f"They gave another address to write to ({ref}): thank them in one line and say you'll reach out there. Don't pitch.\n" if ref else '')
-                  + ("They answered 'Want to see what I mean?' about the first 20 seconds of their newest video. If they said yes, " + ('include this line: "' + bz.strip() + '" and ' if busy else 'never say you are working with other creators, and ') + "say you'll send a quick 15-20 second version of " + (f'their video {which} (they posted a newer one since, so name this one).' if moved else 'their newest one.') + (f" What the email pointed at: {W.get('recent_change') or W.get('trial_fix')}. If they ask what you mean, answer with that in one plain sentence." if W.get('recent_change') or W.get('trial_fix') else '') + "\n" if (lead.get('outreach') or {}).get('style') == 'winner' and not later and not trial else '') +
+                  + (("They answered " + ('your follow-up "Do you do all the editing yourself?", so a yes only means they edit themselves: ask if you should send the 20 second version, so they can see how their next video could start. The first email asked ' if last_fu(lead) == 'time' and k != 'sure' else '') + "'Want me to send you a 20 second version?': their best point comes late and the version opens with it. If they said yes, " if pt else "They answered 'Want to see what I mean?' about the first 20 seconds of their newest video. If they said yes, ") + ('include this line: "' + bz.strip() + '" and ' if busy else 'never say you are working with other creators, and ') + "say you'll send a quick 15-20 second version of " + (which + '.' if pt else f'their video {which} (they posted a newer one since, so name this one).' if moved else 'their newest one.') + (f" What the email pointed at: {W.get('recent_change') or W.get('trial_fix')}. If they ask what you mean, answer with that in one plain sentence." if W.get('recent_change') or W.get('trial_fix') else '') + "\n" if (lead.get('outreach') or {}).get('style') == 'winner' and not later and not trial else '') +
                   (("You already sent the free 15-20 second edit: never offer it again. If they like it, suggest a quick 10-minute call, then the price. " if lead.get('sample_sent') else '') + ("You already gave them a price. " if lead.get('status') == 'pitched' else '') if trial else '') +
                   ("\nTHIS IS NOT THEIR FIRST ANSWER, and this wins over the rules above. The conversation so far, oldest first:\n<<<\n" + '\n---\n'.join(('RITCH: ' if w == 'you' else 'THEM: ') + x for w, x in convo) + "\n>>>\nAnswer only their newest message, in line with what was already said. Don't introduce yourself again, don't repeat an offer or a line that is already there, and never say something was done or sent unless the conversation shows it.\n" if later else '') +
                   "Ritch's rules:\n" + X._rules()[:6000] + f"\n\nTheir channel: {lead.get('title')} ({lead.get('niche')}). Their reply:\n<<<\n{reply}\n>>>\n"
@@ -718,6 +892,7 @@ def reply_text(lead, reply, convo=None):
 def reply_draft(lead):
     import sr_compose as X
     if not (lead.get('outreach') or {}).get('thread_id'): return {'error': 'No email thread for this lead yet'}
+    if said_no(lead): return {'error': NO_MSG}
     r = their_last_reply(lead)
     if not r: return {'error': "Couldn't find their reply in the thread"}
     try: convo = talk(lead)
@@ -737,7 +912,7 @@ def promised(lead):
     so the first 20 seconds the email talks about weren't even in it"""
     import sr_compose as X
     W = X.winner_fields(lead)
-    if not W or W.get('skip') or W.get('recent_id') != (lead.get('latest_video') or {}).get('video_id'): return None
+    if not W or W.get('skip') or W.get('mode') != 'point' and W.get('recent_id') != (lead.get('latest_video') or {}).get('video_id'): return None
     t = (W.get('trial_line') or {}).get('seconds'); y = W.get('y'); far = max([int(x) for x in (t, y) if x is not None] or [0])
     if W.get('mode') == 'note' and (y or 0) > 90: return max(0, int(y) - 15), int(y) + 80, 'the part you noticed'
     return 0, max(95, min(far + 30, 300)), 'the opening, what your email promised' + (f', up to the line at {far // 60}:{far % 60:02d} it needs' if far > 65 else '')
@@ -765,11 +940,13 @@ def emailed_video(lead):
     if (lead.get('outreach') or {}).get('style', 'winner') != 'winner' or not W or W.get('skip') or not W.get('recent_id') or W['recent_id'] == lv.get('video_id'): return lv
     return {'video_id': W['recent_id'], 'title': W.get('recent_title') or ''}
 _GONE = re.compile(r'(?i)private video|video unavailable|has been removed|members[- ]only|join this channel|been terminated|not available in your country|premieres? in|live event')
+NO_CLIP = "SwipeReach doesn't download from YouTube any more. Ask them for the video file, the quality is better too"
 def sample_kit(lead, log=lambda m: None):
     import sr_compose as X, subprocess
     lead = dict(lead, latest_video=emailed_video(lead))
     vid = (lead.get('latest_video') or {}).get('video_id')
     if not vid: return {'error': "there's no YouTube video saved for this lead, so there is nothing to clip. Ask them which video to use"}
+    if not C.yt_down(): return {'error': NO_CLIP}
     yd, ff = X._tool('yt-dlp'), X._tool('ffmpeg')
     if not yd or not ff: return {'error': "Two helper programs are missing (yt-dlp and ffmpeg, in C:\\ZXP\\bin), so the clip can't be downloaded"}
     try: X.lead_transcript(lead)
@@ -857,31 +1034,156 @@ def their_morning(lead, hour=9):
     return (t - timedelta(hours=off)).astimezone(timezone.utc)
 
 
+def after_testing(now=None):
+    """testing mode went off: emails whose time passed meanwhile never leave in a pile. Each gets a new time: their next morning, at least 10 minutes after any other"""
+    now = now or datetime.now(timezone.utc); idx = _idx(); gap = timedelta(minutes=10); new = {}
+    with _QLK:
+        S = C.load_settings(); q = S.get('send_queue') or []; late = [x for x in q if not _dt(x['at']) or _dt(x['at']) <= now + timedelta(minutes=10)]
+        if late:
+            taken = sorted(_dt(x['at']) for x in q if x not in late)
+            for x in late:
+                t = their_morning(idx.get(x['cid']) or {})
+                while any(abs(t - y) < gap for y in taken): t += timedelta(minutes=random.randint(3, 8))
+                taken.append(t); new[x['cid']] = t.isoformat()
+            S['send_queue'] = [dict(x, at=new[x['cid']]) if x['cid'] in new else x for x in q]
+        a = dict(S.get('autosend') or {})
+        if a.get('on'): a['next'] = (now + timedelta(minutes=random.uniform(*AUTO_GAP))).isoformat(); S['autosend'] = a
+        if late or a.get('on'): C.save_settings(S)
+    if new:
+        def f(L):
+            for l in L:
+                if l.get('channel_id') in new and (l.get('outreach') or {}).get('fu_at'): l['outreach']['fu_at'] = new[l['channel_id']]
+            return True
+        C.mutate(f, list(new))
+    return len(new)
+def _idx(): return C._index() if C.leads_ro() is not None else {}
+
+
 def queue():
-    return list(C.load_settings().get('send_queue') or [])
+    """every email that will go out by itself: timed ones, and the ones you approved for automatic sending (auto=True, with about when)"""
+    return list(C.load_settings().get('send_queue') or []) + auto_line()
 
 
 _QLK = threading.RLock()   # the send queue is changed from the Gmail check, clicks and the 30 s sender: one at a time
 def schedule(cid, draft_id, at):
   with _QLK:
     S = C.load_settings(); q = [x for x in (S.get('send_queue') or []) if x['cid'] != cid]
-    q.append({'cid': cid, 'draft_id': draft_id, 'at': at.isoformat()}); S['send_queue'] = q; C.save_settings(S)
+    q.append({'cid': cid, 'draft_id': draft_id, 'at': at.isoformat()}); S['send_queue'] = q
+    if S.get('auto_queue'): S['auto_queue'] = [x for x in S['auto_queue'] if x['cid'] != cid]   # a fixed time replaces automatic sending, never both
+    C.save_settings(S)
 
 
 def unschedule(cid):
   with _QLK:
-    S = C.load_settings(); q = S.get('send_queue') or []; S['send_queue'] = [x for x in q if x['cid'] != cid]
-    if len(S['send_queue']) < len(q): C.save_settings(S)
+    S = C.load_settings(); q = S.get('send_queue') or []; a = S.get('auto_queue') or []
+    S['send_queue'] = [x for x in q if x['cid'] != cid]; S['auto_queue'] = [x for x in a if x['cid'] != cid]
+    if len(S['send_queue']) < len(q) or len(S['auto_queue']) < len(a): C.save_settings(S)
+
+
+# ---------- automatic sending: emails you read and approved leave one by one ----------
+AUTO_RAMP = [5, 10, 15, 20]   # first emails a day, by week since you turned it on. A personal Gmail that suddenly sends a lot gets flagged
+AUTO_GAP = (9, 20)            # minutes between two of them, a different number each time
+AUTO_HOURS = (8, 18)          # only on weekdays, in the creator's daytime
+
+
+def auto_cfg(S=None): return dict((S or C.load_settings()).get('autosend') or {})
+
+
+def auto_save(**kw):
+    with _QLK: S = C.load_settings(); S['autosend'] = dict(S.get('autosend') or {}, **kw); C.save_settings(S); return S['autosend']
+
+
+def auto_limit(day=None):
+    a = auto_cfg(); d = _dt(a.get('start')); wk = max(0, ((day or _today()) - d.astimezone().date()).days // 7) if d else 0
+    return min(int(a.get('max') or 20), AUTO_RAMP[min(wk, len(AUTO_RAMP) - 1)])
+
+
+def auto_left():
+    """how many more may leave today: every first email counts, also the ones you sent by hand. A warm-up that is on wins"""
+    a = auto_cfg(); n = max(sent_today(True, drafts=False), int(a.get('n') or 0) if a.get('day') == _today().isoformat() else 0)
+    left = auto_limit() - n; w = warmup()
+    if w.get('on'): left = min(left, w['limit'] - sent_today(drafts=False))
+    return max(0, left)
+
+
+def auto_awake(lead, now=None):
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc); t = now + timedelta(hours=tz_of(lead, now)); return t.weekday() < 5 and AUTO_HOURS[0] <= t.hour < AUTO_HOURS[1]
+
+
+def auto_line(now=None):
+    """the approved emails in order, each with about when it leaves ('at' is None while automatic sending is off)"""
+    S = C.load_settings(); q = S.get('auto_queue') or []; a = auto_cfg(S)
+    if not q: return []
+    if not a.get('on'): return [dict(x, at=None, auto=True) for x in q]
+    now = now or datetime.now(timezone.utc); nx = _dt(a.get('next')); start = max(now + timedelta(minutes=1), nx or now); used, per, out = [], {_today(): auto_limit() - auto_left()}, []
+    gap = timedelta(minutes=sum(AUTO_GAP) / 2); idx = C._index() if C.leads_ro() is not None else {}
+    for x in q:
+        l = idx.get(x['cid']) or {}; t = start
+        for _ in range(3000):
+            d = t.astimezone().date()
+            if per.get(d, 0) >= auto_limit(d): t = datetime.combine(d + timedelta(days=1), datetime.min.time()).astimezone(); continue
+            if not auto_awake(l, t): t += timedelta(minutes=15); continue
+            c = next((u for u in used if abs(u - t) < gap), None)
+            if c: t = c + gap; continue
+            break
+        used.append(t); d = t.astimezone().date(); per[d] = per.get(d, 0) + 1; out.append(dict(x, at=t.astimezone(timezone.utc).isoformat(), auto=True))
+    return out
+
+
+def auto_add(cid, draft_id, text):
+    unschedule(cid)
+    with _QLK: S = C.load_settings(); S['auto_queue'] = (S.get('auto_queue') or []) + [{'cid': cid, 'draft_id': draft_id, 'text': text}]; C.save_settings(S)
+
+
+def auto_set(on, most=None):
+    a = auto_cfg(); now = datetime.now(timezone.utc); last = _dt(a.get('last') or a.get('start'))
+    kw = {'on': bool(on), 'paused': ''}
+    if most: kw['max'] = max(1, min(AUTO_RAMP[-1], int(most)))
+    if on and not a.get('on'):
+        kw['since'] = now.isoformat()   # bounces from before don't stop it again
+        if not last or now - last > timedelta(days=14): kw['start'] = now.isoformat()   # new, or a long break: from 5 a day again
+    return auto_save(**kw)
+
+
+def auto_bounces(days=7):
+    """addresses that came back this week, since you last turned it on"""
+    a = auto_cfg(); since = max([x for x in (_dt(a.get('since')), datetime.now(timezone.utc) - timedelta(days=days)) if x]); n = 0
+    for l in C.worked():
+        d = _dt((l.get('outreach') or {}).get('sent_at'))
+        if l.get('status') == 'bounced' and d and d >= since: n += 1
+    return n
+
+
+def auto_pick(now=None):
+    """the next approved email that may leave right now, or None. Emails whose lead changed are taken out of the line"""
+    now = now or datetime.now(timezone.utc); S = C.load_settings(); a = auto_cfg(S); q = S.get('auto_queue') or []
+    if not a.get('on') or not q: return None
+    nx = _dt(a.get('next'))
+    if nx and now < nx <= now + timedelta(hours=3): return None   # further away than that = the PC clock was changed
+    if not auto_left(): return None
+    idx = C._index()
+    for x in q:
+        l = idx.get(x['cid']) or {}
+        if l.get('status') != 'drafted' or said_no(l): unschedule(x['cid']); continue   # sent by hand, answered, skipped or deleted
+        if auto_awake(l, now): return x
+
+
+def auto_state():
+    S = C.load_settings(); a = auto_cfg(S); idx = C._index() if C.leads_ro() is not None else {}
+    return {'on': bool(a.get('on')), 'max': int(a.get('max') or 20), 'limit': auto_limit(), 'left': auto_left(), 'paused': a.get('paused') or '', 'ramp': AUTO_RAMP,
+            'items': [{'cid': x['cid'], 'at': x['at'], 'title': (idx.get(x['cid']) or {}).get('title') or ''} for x in auto_line()]}
 
 
 def send_due(limit=2):
     """called every 30 s by the app: sends drafts whose time has come (only while the app is open)"""
     import sr_compose as X
     S = C.load_settings(); q = S.get('send_queue') or []; now = datetime.now(timezone.utc); sent, keep, errs, done, moved, tries, stopped, names = [], [], [], set(), [], {}, [], []
+    hold = X.testing()
     for x in sorted(q, key=lambda x: x.get('tries') or 0):   # one that keeps failing goes to the back: two bad ones used to hold up every other timed email
         if _dt(x['at']) and _dt(x['at']) <= now:
             ld = next((l for l in C.leads_ro() if l.get('channel_id') == x['cid']), {}) or {}
-            if ld.get('status') not in ('drafted', 'contacted', 'followup'):
+            if hold and not ld.get('test_of'): keep.append(x); continue   # testing mode: real emails wait, untouched
+            if ld.get('status') not in ('drafted', 'contacted', 'followup') or said_no(ld):
                 done.add((x['cid'], x['draft_id'])); continue   # they answered, or you skipped / deleted / took them back since this was timed: drop it, the draft stays in Gmail
             if now - _dt(x['at']) > timedelta(minutes=90) and not awake_there(ld, now) and not x.get('moved'):   # SwipeReach was closed at 9 AM their time: not in the middle of their night, but once their next morning (after one move it goes out whenever the app is open)
                 moved.append(dict(x, at=their_morning(ld).isoformat(), moved=True)); continue
@@ -890,8 +1192,14 @@ def send_due(limit=2):
                 try: el = X.elsewhere(ld)
                 except Exception: el = None
                 if el: X._EL.pop(x['cid'], None); done.add((x['cid'], x['draft_id'])); continue   # the Gmail check moves them to Replied
+                try:   # their uploads, counted again on the day it goes out
+                    ld = copy.deepcopy(ld)
+                    if X.fresh_fu(ld, x['draft_id']): C.patch(x['cid'], outreach=ld['outreach'])
+                except X.VideoDown: C.patch(x['cid'], outreach=ld['outreach']); done.add((x['cid'], x['draft_id'])); continue   # their video is gone: it stays in Drafts, unsent
+                except Exception as e: log.info('follow-up not refreshed: %s', e)
             try:
-                X.gmail().users().drafts().send(userId='me', body={'id': x['draft_id']}).execute(); sent.append(x['cid']); names.append(ld.get('title') or ''); done.add((x['cid'], x['draft_id']))
+                X.send_draft_id(x['draft_id']); sent.append(x['cid']); names.append(ld.get('title') or ''); done.add((x['cid'], x['draft_id']))
+            except X.Held: keep.append(x)   # switched on in the last second
             except Exception as e:
                 if 'notFound' in str(e) or '404' in str(e): done.add((x['cid'], x['draft_id']))   # you sent or deleted it yourself: the Gmail check says which
                 else:
@@ -905,7 +1213,7 @@ def send_due(limit=2):
         with _QLK: S = C.load_settings(); S['send_queue'] = [dict(x, tries=tries[(x['cid'], x['draft_id'])]) if (x['cid'], x['draft_id']) in tries else x for x in (S.get('send_queue') or [])]; C.save_settings(S)
     if stopped:   # it is an ordinary draft again: Follow-ups says "send it"
         ids = {x['cid'] for x in stopped}
-        C.mutate(lambda L: [l['outreach'].pop('fu_at', None) for l in L if l.get('channel_id') in ids and l.get('outreach')] and None)
+        C.mutate(lambda L: [l['outreach'].pop('fu_at', None) for l in L if l.get('channel_id') in ids and l.get('outreach')] and None, ids)
     if moved:
         with _QLK:
             S = C.load_settings(); mv = {(x['cid'], x['draft_id']): x for x in moved}; S['send_queue'] = [mv.get((x['cid'], x['draft_id']), x) for x in (S.get('send_queue') or [])]; C.save_settings(S)
@@ -913,7 +1221,7 @@ def send_due(limit=2):
             for l in L:
                 for (c, _), x in mv.items():
                     if l.get('channel_id') == c and (l.get('outreach') or {}).get('fu_at'): l['outreach']['fu_at'] = x['at']
-        C.mutate(f)
+        C.mutate(f, [c for c, _ in mv])
     return {'sent': sent, 'names': names, 'errors': errs, 'moved': len(moved), 'stopped': stopped}
 
 
@@ -933,7 +1241,7 @@ def wrote_back(l):
 
 
 def insights(min_n=3):
-    sent = [l for l in C.leads_ro() if (l.get('outreach') or {}).get('sent_at') and l.get('status') != 'bounced']   # an email that came back never got a chance: same as the Pipeline numbers
+    sent = [l for l in C.worked() if not l.get('test_of') and (l.get('outreach') or {}).get('sent_at') and l.get('status') != 'bounced']   # an email that came back never got a chance: same as the Pipeline numbers
     def table(key):
         g = {}
         for l in sent:
@@ -964,27 +1272,56 @@ _FRESH = {}   # channel_id -> (checked at, newest long video or None)
 _SHORT = {}   # video_id -> True if it's a Short
 _FRESH_RUN = [False]
 def _rss(cid):
-    import html
-    req = urllib.request.Request('https://www.youtube.com/feeds/videos.xml?channel_id=' + urllib.parse.quote(cid), headers={'User-Agent': 'Mozilla/5.0'})
-    x = urllib.request.urlopen(req, timeout=8).read().decode('utf-8', 'ignore'); E = []
-    for m in re.finditer(r'<entry>(.*?)</entry>', x, re.S):
-        b = m.group(1); g = lambda rx: (re.search(rx, b, re.S) or [None, ''])[1]
-        vid = g(r'<yt:videoId>([^<]+)')
-        if vid: E.append({'video_id': vid, 'title': html.unescape(g(r'<title>([^<]*)')), 'published_raw': g(r'<published>([^<]+)'),
-                          'views': g(r'<media:statistics views="(\d+)"'), 'thumbnail': f'https://i.ytimg.com/vi/{vid}/mqdefault.jpg'})
-    return E
+    """their 15 newest uploads through YouTube's official API (2 units). It was the RSS feed plus a look at youtube.com for every video: automatic visits to the website, which YouTube's terms don't allow (27 Dec)"""
+    L = C.ls(); pr = L.execute_with_rotation(lambda yt: yt.playlistItems().list(part='contentDetails', playlistId='UU' + cid[2:], maxResults=15).execute(), 1)
+    ids = [i['contentDetails']['videoId'] for i in (pr or {}).get('items', []) if (i.get('contentDetails') or {}).get('videoId')]
+    if not ids: return []
+    vr = L.execute_with_rotation(lambda yt: yt.videos().list(part='snippet,statistics,contentDetails', id=','.join(ids)).execute(), 1); E = []
+    for v in (vr or {}).get('items', []):
+        sn = v.get('snippet') or {}; up = sn.get('liveBroadcastContent', 'none') in ('live', 'upcoming')
+        _SHORT[v['id']] = not up and int(L.parse_duration((v.get('contentDetails') or {}).get('duration', 'PT0S')) or 0) <= 180   # Shorts are 3 minutes at most
+        E.append({'desc': (sn.get('description') or '')[:1500], 'video_id': v['id'], 'title': sn.get('title', ''), 'published_raw': sn.get('publishedAt', ''),
+                  'views': '0' if up else str((v.get('statistics') or {}).get('viewCount') or '1'), 'thumbnail': f"https://i.ytimg.com/vi/{v['id']}/mqdefault.jpg"})
+    return sorted(E, key=lambda e: e['published_raw'], reverse=True)
 def _is_short(vid):
-    """youtube.com/shorts/ID answers 200 for a Short and redirects for a normal video"""
-    if vid in _SHORT: return _SHORT[vid]
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *a, **k): return None
+    """3 minutes or less, from the same answer. None = not known"""
+    return _SHORT.get(vid)
+_FEED = {}   # channel -> (read at, feed): a follow-up asks twice in the same minute
+def _feed(lead):
+    cid = str(lead.get('test_of') or lead.get('channel_id') or '')
+    if not re.match(r'UC[\w-]{20,}$', cid): return []
+    if time.time() - _FEED.get(cid, (0,))[0] > 600: _FEED[cid] = (time.time(), _rss(cid))
+    return _FEED[cid][1]
+def upload_facts(lead):
+    """their uploads right now, from the free feed (no Claude, no quota): {'ages': days since each long video, 'full': how many days back we can see, 'editor': credited}.
+    {} = couldn't look, so nothing is claimed"""
     try:
-        r = urllib.request.build_opener(NoRedirect).open(urllib.request.Request('https://www.youtube.com/shorts/' + vid, method='HEAD', headers={'User-Agent': 'Mozilla/5.0'}), timeout=6)
-        v = r.status == 200
-    except urllib.error.HTTPError as e: v = False if 300 <= e.code < 400 else None
-    except Exception: v = None
-    if v is not None: _SHORT[vid] = v
-    return v   # None = YouTube didn't answer
+        E = [e for e in _feed(lead) if str(e.get('views')) != '0' and _dt(e['published_raw'])]; now = datetime.now(timezone.utc)
+        if not E: return {}
+        lives = set((lead.get('research') or {}).get('lives') or []); ages = []
+        age = lambda e: (now - _dt(e['published_raw'])).total_seconds() / 86400
+        E.sort(key=age)
+        for e in E:
+            a = age(e)
+            if a > 28: break
+            s = _is_short(e['video_id'])
+            if s is None: return {}
+            if s or e['video_id'] in lives: continue
+            ages.append(a)
+        ed = False
+        try: ed = bool(C.editor_credits([{'description': e.get('desc') or ''} for e in E], lead.get('title') or '')[0])
+        except Exception: pass
+        return {'ages': ages, 'full': 999 if len(E) < 15 else age(E[-1]), 'editor': ed}
+    except Exception as e: log.info('uploads for the follow-up: %s', e); return {}
+def video_up(lead, vid):
+    """is the video of the first email still public? Their feed first, then YouTube's own API (1 unit). No answer = nothing says it changed"""
+    try:
+        if any(e['video_id'] == vid for e in _feed(lead)): return True
+    except Exception: pass
+    try: r = C.ls().execute_with_rotation(lambda yt: yt.videos().list(part='status', id=vid).execute(), 1)
+    except Exception as e: log.info('is that video still up: %s', e); return True
+    if not isinstance(r, dict) or 'items' not in r: return True
+    return any((v.get('status') or {}).get('privacyStatus') != 'private' for v in r['items'])
 def _newest_long(cid):
     E = _rss(cid); known = ((C._index().get(cid) or {}).get('latest_video') or {}).get('video_id')
     for e in E:   # their newest real video (Shorts skipped): that's what the compliment is about. All 15, not 4: someone who posts a Short a day hid their new long video, and the email called an older one "your newest one"
@@ -1018,12 +1355,17 @@ def freshen(cids, workers=12):
                                  'published': e['published_raw'][:10], 'published_raw': e['published_raw'], 'views': e['views'], 'duration': ''}
             n += 1
         return n
-    return C.mutate(f)
+    return C.mutate(f, upd)
+def old_style(l):
+    """a saved first email from before the current style (the current one always asks "Want me to send you a 20 second version")"""
+    import sr_compose as X
+    b = (l.get('draft') or {}).get('body') or ''
+    return bool(b.strip()) and l.get('mode') != 'manual' and X.WINNER_ASK.lower() not in b.lower()
 def newer_than_email(l):
     """their newest video when it came out AFTER this email was written about another one ('your newest one' would be wrong), else None"""
     import sr_compose as X
     W = X.winner_fields(l); lv = l.get('latest_video') or {}; new = lv.get('video_id')
-    if not W or W.get('skip') or not new or not W.get('recent_id') or W['recent_id'] == new: return None
+    if not W or W.get('skip') or not new or not W.get('recent_id') or W['recent_id'] == new or W.get('mode') == 'point': return None   # the main email names the video by its topic, so it stays true
     if (l.get('note_w') or {}).get('mode') != 'note' and new in [v.get('id') for v in ((l.get('research') or {}).get('videos') or [])]: return None   # known when it was written: it picked another recent one on purpose
     if new in ((l.get('research') or {}).get('lives') or []): return None   # a live stream: the email is about their newest edited video
     return lv
@@ -1037,43 +1379,56 @@ def freshen_bg(cids):
 
 _ROLE_COLD = re.compile(r'^(info|support|sales|admin|office|help|enquiries|inquiries|mail|noreply|orders|billing|service|customerservice)\b')   # a company desk, rarely the creator
 _ROLE_OK = re.compile(r'^(contact|hello|hi|team|business|partnerships?|collabs?|booking|management|media|press|marketing)\b')   # usually the creator's own business inbox
-def today(n=None, wait=False):
+_TB = {}
+def _today_pts(l):
+    """how good this lead is to email, from its own numbers. -> (points, reasons) or None = never on today's list"""
+    if l.get('status', 'new') != 'new' or not l.get('email') or (l.get('email_check') or {}).get('ok') is False or said_no(l): return None
+    if l.get('tier') not in ('HIGH', 'MEDIUM') or l.get('niche') in C.SKIP_NICHES or l.get('niche') in ('affiliate marketing', 'cars', 'motorcycles', 'military'): return None   # kinds of channels you skip: never on the list for today
+    r = ' '.join(l.get('reasons') or []); sig = [s[0] for s in (l.get('signals') or [])]
+    pts = float(l.get('score') or 0); why = []
+    mv = l.get('median_views') or 0   # real views first: "their editor left" put channels with 90 views a video at the top
+    if (l.get('fit') or {}).get('k') == 'biz' and l.get('tier') == 'HIGH': pass   # a business pays from what it sells: few views don't push it down
+    elif mv and not (l.get('draft') or {}).get('body'): pts -= 90 if mv < 1000 else 30 if mv < 2500 else 12 if mv < 5000 else 0
+    if (l.get('draft') or {}).get('body'):   # finished work first, but only when it can really go out as it is
+        if old_style(l): why.append('has an email in your earlier style: write a new one')
+        elif newer_than_email(l): why.append('email written, but they posted a newer video since: write it again')
+        else: pts += 45; why.append('email already written: read it and send')
+    elif l.get('skip_reason'): pts -= 30
+    if 'editor_left' in sig or 'not in the latest videos' in r: pts += 25; why.append('their editor seems to have left')
+    if 'slowing' in sig or 'may be overwhelmed' in r: pts += 10; why.append('uploads slowing down')
+    if (l.get('growth_x') or 0) >= 1.6: pts += 8; why.append(f"recent video at {l['growth_x']}x usual views" if l['growth_x'] <= 20 else 'recent video far above their usual views')
+    if 'pays_editor' in sig or 'credits an editor' in r: pts += 6
+    if ('pays_editor' in sig or 'credits an editor' in r) and 'their editor seems to have left' not in why: why.append('already pays an editor')
+    if (l.get('fresh') or {}).get('why'): pts += 9; why.append('just started ' + l['fresh']['why'])
+    if (l.get('email_check') or {}).get('ok') is True: pts += 3
+    if is_agency(l.get('email')): pts -= 12; why.append('agency email (may not reach them)')
+    u = (l.get('email') or '').split('@')[0].lower()
+    if _ROLE_COLD.match(u): pts -= 8; why.append('shared inbox (info@ / support@): may not reach them')
+    elif _ROLE_OK.match(u): pts -= 2
+    return pts, why
+def today(n=None, wait=False, biz=False):
+    """biz = only business owners (the "Business owners" button on the Leads page)"""
     w = warmup(); goal = int(((C.load_settings().get('ui') or {}).get('goal')) or 30)
     if not w.get('on'): w = dict(w, sent_today=sent_today(True))   # 30 automatic follow-ups are not 30 new people
     n = n or (w['left'] if w.get('on') else max(0, goal - w['sent_today'])) or 0
     boost = niche_boost(); picks = []
-    for l in C.leads_ro():
-        if l.get('status', 'new') != 'new' or not l.get('email') or (l.get('email_check') or {}).get('ok') is False: continue
-        if l.get('tier') not in ('HIGH', 'MEDIUM') or l.get('niche') in C.SKIP_NICHES or l.get('niche') in ('investing', 'affiliate marketing', 'cars', 'motorcycles', 'military'): continue   # kinds of channels you skip: never on the list for today
-        r = ' '.join(l.get('reasons') or []); sig = [s[0] for s in (l.get('signals') or [])]
-        pts = float(l.get('score') or 0); why = []
-        mv = l.get('median_views') or 0   # real views first: "their editor left" put channels with 90 views a video at the top
-        if mv and not (l.get('draft') or {}).get('body'): pts -= 90 if mv < 1000 else 30 if mv < 2500 else 12 if mv < 5000 else 0
-        if (l.get('draft') or {}).get('body'): pts += 45; why.append('email already written: read it and send')   # finished work first
-        elif l.get('skip_reason'): pts -= 30
-        if 'editor_left' in sig or 'not in the latest videos' in r: pts += 25; why.append('their editor seems to have left')
-        if 'slowing' in sig or 'may be overwhelmed' in r: pts += 10; why.append('uploads slowing down')
-        if (l.get('growth_x') or 0) >= 1.6: pts += 8; why.append(f"recent video at {l['growth_x']}x usual views" if l['growth_x'] <= 20 else 'recent video far above their usual views')
-        if 'pays_editor' in sig or 'credits an editor' in r: pts += 6
-        if ('pays_editor' in sig or 'credits an editor' in r) and 'their editor seems to have left' not in why: why.append('already pays an editor')
-        if (l.get('fresh') or {}).get('why'): pts += 9; why.append('just started ' + l['fresh']['why'])
-        if (l.get('email_check') or {}).get('ok') is True: pts += 3
-        if is_agency(l.get('email')): pts -= 12; why.append('agency email (may not reach them)')
-        u = (l.get('email') or '').split('@')[0].lower()
-        if _ROLE_COLD.match(u): pts -= 8; why.append('shared inbox (info@ / support@): may not reach them')
-        elif _ROLE_OK.match(u): pts -= 2
-        b = boost.get(l.get('niche'))
-        if b:
-            pts += b
-            if abs(b) >= 3: why.append(f"{l.get('niche')} replies {'more' if b > 0 else 'less'} than average")
-        picks.append((pts, l['channel_id'], why))
+    for l in C.mailable():
+        c = l['channel_id']; v = C.ver(c); h = _TB.get(c)
+        if h is None or h[0] != v: h = _TB[c] = (v, _today_pts(l))   # worked out again only when the lead changed
+        if h[1] is None or biz and not ((l.get('fit') or {}).get('k') == 'biz' or C.is_owner(l)): continue
+        own = (l.get('fit') or {}).get('k') == 'biz' or C.is_owner(l)
+        if l.get('tier') != 'HIGH' and not (l.get('draft') or {}).get('body'): continue   # Ritch, Dec 26: he only wants to email the great ones
+        why = h[1][1]; F = l.get('fit') or {}
+        if F.get('why'): why = [x for x in F['why'][:2] if x not in why] + why
+        picks.append((h[1][0] + (boost.get(l.get('niche')) or 0) + 100 * own, c, why))   # business owners first, creators after them
     # fresh uploads first: check the newest video of the best candidates (free RSS, 6 h cache) and rank by how new it is
-    picks.sort(key=lambda x: -x[0]); top = picks[:max(60, 4 * max(0, n))]
+    top = heapq.nlargest(max(60, 4 * max(0, n)), picks, key=lambda x: x[0])   # only the best few are needed, not all 25,000 in order
     if wait: freshen([p[1] for p in top])
     else: freshen_bg([p[1] for p in top])
     idx = C._index(); now = datetime.now(timezone.utc); out = []
     for pts, cid, why in top:
-        l = idx.get(cid) or {}; lv = l.get('latest_video') or {}; d = _dt(lv.get('published_raw') or lv.get('published'))
+        l = idx.get(cid) or {}; b = boost.get(l.get('niche')) or 0; why = why + [f"{l.get('niche')} replies {'more' if b > 0 else 'less'} than average"] if abs(b) >= 3 else list(why)
+        lv = l.get('latest_video') or {}; d = _dt(lv.get('published_raw') or lv.get('published'))
         if d:
             age = (now - d).total_seconds() / 86400
             if age <= 7 and 'uploads slowing down' in why: pts -= 10; why = [w for w in why if w != 'uploads slowing down']   # they just posted
@@ -1090,10 +1445,11 @@ def today(n=None, wait=False):
 # 13) DM BACKUP when email gets no answer
 # =====================================================================================================
 def dm_backups():
+    import sr_compose as X
     out = []
-    for l in C.leads_ro():
+    for l in C.worked():
         o = l.get('outreach') or {}
-        if not (l.get('status') == 'no_answer' or (l.get('status') in ('contacted', 'followup') and len(o.get('followups') or []) >= 3)): continue
+        if not (l.get('status') == 'no_answer' or (l.get('status') in ('contacted', 'followup') and len(o.get('followups') or []) >= X.fu_max(l))): continue
         if o.get('dm_tried'): continue
         txt = ' '.join(str(l.get(k) or '') for k in ('contacts', 'about'))
         links = []
@@ -1113,7 +1469,7 @@ def dm_done(cid):
     def f(L):
         for x in L:
             if x['channel_id'] == cid: x.setdefault('outreach', {})['dm_tried'] = _today().isoformat()
-    C.mutate(f)
+    C.mutate(f, [cid])
 
 
 # =====================================================================================================
@@ -1183,7 +1539,7 @@ def proof_for(lead):
 def testimonial_due():
     """clients you've worked with for 2+ weeks and haven't asked for a testimonial yet"""
     out = []
-    for l in C.leads_ro():
+    for l in C.worked():
         if l.get('status') not in ('client', 'won') or l.get('testimonial_asked'): continue
         h = [x for x in (l.get('history') or []) if x.get('status') in ('client', 'won')]
         t = _dt(h[-1]['t']) if h else None
@@ -1196,7 +1552,7 @@ def testimonial_due():
 # =====================================================================================================
 def client_care():
     out = []
-    for l in C.leads_ro():
+    for l in C.worked():
         if l.get('status') not in ('client', 'won'): continue
         lv = l.get('latest_video') or {}; r = ' '.join(l.get('reasons') or [])
         ideas = []
@@ -1215,8 +1571,9 @@ def editor_leads():
     """every editor credited by your leads, grouped (one editor can cut for several of your leads), with a short message ready.
     The offer is the course's: help with the boring parts (syncing, pulling clips, a first assembly) when they're swamped."""
     ed = {}
-    for l in C.leads_ro():
+    for l in C.kept('editors', lambda l: any('credits an editor' in str(r) for r in l.get('reasons') or [])):
         for r in l.get('reasons') or []:
+            if 'credits an editor' not in str(r): continue
             m = _ED_RX.search(str(r))
             if not m: continue
             names = [x for x in (C._ED_TAIL.sub('', x.strip(' .,:-')) for x in m.group(1).split(',')) if C.real_editor(x, l.get('title'))]
@@ -1272,7 +1629,7 @@ def care_nudge(l, now=None):
 # =====================================================================================================
 def weekly(days=7):
     import sr_brain as B
-    now = datetime.now(timezone.utc); since = now - timedelta(days=days); L = C.leads_ro()
+    now = datetime.now(timezone.utc); since = now - timedelta(days=days); L = C.worked()
     ins = lambda s: (_dt(s) or datetime(1970, 1, 1, tzinfo=timezone.utc)) >= since
     prev = lambda s: since - timedelta(days=days) <= (_dt(s) or datetime(1970, 1, 1, tzinfo=timezone.utc)) < since
     hit = lambda l, sts, f: any(h.get('status') in sts and f(h.get('t')) for h in (l.get('history') or []))
@@ -1283,7 +1640,12 @@ def weekly(days=7):
         return min(t).isoformat() if t else None
     got = lambda l, f: wrote_back(l) and f(first(l))
     rep = [l for l in L if got(l, ins)]
-    added = sum(1 for l in L if ins(l.get('added')))
+    cut = since.astimezone(timezone.utc).isoformat()[:19]; added = look = waking = 0
+    for l in C.kept('week', lambda l, day=cut[:10]: str(l.get('added') or '')[:10] >= day or bool(l.get('fresh')), key=cut[:10], order=False):   # new this week, or something new going on. Dates compared as text: much faster
+        if str(l.get('added') or '')[:19] >= cut:
+            added += 1; look += str(l.get('query') or '').startswith(('lookalike', 'similar to'))
+        f_ = l.get('fresh')
+        if f_ and ins(f_.get('t')): waking += 1
     niches = {}
     for l in rep: niches[l.get('niche') or '?'] = niches.get(l.get('niche') or '?', 0) + 1
     try: top = [x['q'] for x in B.summary()['top'][:3]]
@@ -1308,8 +1670,8 @@ def weekly(days=7):
             'rate': round(100 * len(rep) / sent) if sent else 0, 'best_niches': sorted(niches, key=lambda k: -niches[k])[:3], 'best_searches': top,
             'sent_prev': sent_p, 'replies_prev': rep_p, 'closes': len(closes), 'close_names': closes[:6], 'pitched': pitched,
             'styles': styles, 'best_style': judged[0] if judged else None, 'week_styles': week_st,
-            'lookalikes': sum(1 for l in L if ins(l.get('added')) and str(l.get('query') or '').startswith(('lookalike', 'similar to'))),
-            'waking': sum(1 for l in L if ins((l.get('fresh') or {}).get('t')))}
+            'lookalikes': look,
+            'waking': waking}
 
 
 
@@ -1379,5 +1741,5 @@ def fresh_watch(max_n=5000):
                 for k, v in upd[x['channel_id']].items():
                     if v is None: x.pop(k, None)
                     else: x[k] = v
-    if upd: C.mutate(fn)
+    if upd: C.mutate(fn, upd)
     return {'checked': len(stats), 'flagged': flagged}

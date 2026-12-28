@@ -4,7 +4,8 @@ Finds YouTube channels that (1) likely need an editor and (2) can likely pay, in
   creators  - long-form creators (documentary, educational, vlogs, gaming, commentary, storytelling)
   growing   - channels whose recent videos are clearly beating their usual views (the algorithm is pushing them)
 Reuses LeadScraper's proven YouTube code (API keys, quota rotation, caching, email extraction)."""
-import os, time, sys, re, json, time, threading, shutil, statistics, importlib.util
+import functools
+import zlib, os, time, sys, re, json, copy, gc, threading, shutil, statistics, importlib.util
 from datetime import datetime, timezone, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +33,8 @@ def ls():
                 sys.modules.pop('LeadScraper', None)
                 raise RuntimeError('YouTube engine incomplete (build 4): ' + str(getattr(m, '__file__', p)) + ', ' + str(len(dir(m))) + ' names')
             _LS = m
+        for n in ('_EDITOR_CREDIT_RE', '_EDITOR_FALSE'):
+            if isinstance(getattr(_LS, n, None), re.Pattern): setattr(_LS, n, Quick(getattr(_LS, n)))
         try: _LS.load_settings()
         except Exception: pass
         try:   # old app throttles to 5 calls/sec; a 1M-quota key handles far more. Only this app's process, old app untouched.
@@ -147,6 +150,68 @@ def proof_for(niche, mode):
         if re.search(rx, n): return 'strategy gaming' if label == 'gaming' else label
     return 'talking head + educational' if mode != 'creators' else ''
 
+@functools.lru_cache(maxsize=64)
+def _lo(t):
+    x = t.lower()
+    return x if t.isascii() else x.replace('\u0131', 'i').replace('\u017f', 's').replace('\u0307', '')   # the only odd letters a case-insensitive search counts as i / s
+def _needs(rx):
+    """what every text this pattern can match has in it, read from the pattern itself: a list of word groups, at least one word of each group. [] = can't be said"""
+    try:
+        import re._parser as P, re._constants as K
+    except ImportError: import sre_parse as P, sre_constants as K   # Python 3.10 and older
+    MAX = 16
+    def exact(seq):
+        """all the texts this piece can be, when it's only plain letters (a few choices are fine)"""
+        run = {''}
+        for op, av in seq:
+            if op is K.LITERAL and av < 128: add = {chr(av).lower()}
+            elif op is K.IN and all(o is K.LITERAL and a < 128 for o, a in av): add = {chr(a).lower() for _, a in av}
+            elif op is K.SUBPATTERN: add = exact(av[3])
+            elif op is K.BRANCH:
+                bs = [exact(b) for b in av[1]]; add = set().union(*bs) if all(bs) else None
+            elif op is K.MAX_REPEAT and av[0] == 0 and av[1] == 1: add = exact(av[2]); add = add and add | {''}
+            elif op in (K.AT, K.ASSERT, K.ASSERT_NOT): continue   # takes no room: the letters on both sides still touch
+            else: return None
+            if not add or len(add) * len(run) > MAX: return None
+            run = {x + y for x in run for y in add}
+        return run
+    good = lambda c: bool(c) and len(c) <= 120 and all(len(x) > 1 or x and not x.isalnum() and x not in ' .' for x in c)
+    rate = lambda c: (min(min(map(len, c)), 6), -len(c))
+    def need(seq):
+        cs, run = [], {''}
+        for it in seq:
+            add = exact([it])
+            if add and len(add) * len(run) <= MAX: run = {x + y for x in run for y in add}; continue
+            cs.append(run); run = {''}; op, av = it
+            if op is K.SUBPATTERN: cs += need(av[3])
+            elif op in (K.MAX_REPEAT, K.MIN_REPEAT, getattr(K, 'POSSESSIVE_REPEAT', None)) and av[0] >= 1: cs += need(av[2])
+            elif op is K.BRANCH:
+                bs = [max(need(b), key=rate, default=None) for b in av[1]]; cs.append(set().union(*bs) if all(bs) else None)
+            elif add: run = add
+        cs.append(run)
+        return [c for c in cs if good(c)]
+    try: ns = need(P.parse(rx.pattern, rx.flags))
+    except Exception: return []
+    return sorted((tuple(sorted(x for x in w if not any(y != x and y in x for y in w))) for w in ns), key=len)[:4]
+class Quick:
+    """a pattern that first looks whether any word it needs is in the text at all: same answers, and most texts have none of them.
+    A search reads 15 descriptions per channel with hundreds of patterns: it kept Python (and so the window) busy all the time"""
+    __slots__ = ('rx', 'need', 'pattern', 'flags')
+    def __init__(self, rx): self.rx = rx; self.need = _needs(rx); self.pattern = rx.pattern; self.flags = rx.flags
+    def may(self, t):
+        if self.need: t = _lo(t)
+        for ws in self.need:
+            for w in ws:
+                if w in t: break
+            else: return False
+        return True
+    def search(self, t, *a): return self.rx.search(t, *a) if self.may(t) else None
+    def finditer(self, t, *a): return self.rx.finditer(t, *a) if self.may(t) else iter(())
+    def findall(self, t, *a): return self.rx.findall(t, *a) if self.may(t) else []
+    def sub(self, by, t, *a): return self.rx.sub(by, t, *a) if self.may(t) else t
+    def match(self, t, *a): return self.rx.match(t, *a)
+    def fullmatch(self, t, *a): return self.rx.fullmatch(t, *a)
+    def split(self, t, *a): return self.rx.split(t, *a)
 _OSF = {}
 def _fast_list(name):
     """the old detectors, made ~3x faster with the same answers: the text is lowercased once (instead of case-insensitive
@@ -182,7 +247,7 @@ def _fast_list(name):
     out = []
     for x in getattr(_LS, name, []) or []:
         rx, lab = (x if isinstance(x, tuple) else (x, None))
-        try: lp = low(rx.pattern); out.append((re.compile(lp, rx.flags & ~re.IGNORECASE), lit(lp), lab))
+        try: lp = low(rx.pattern); w = lit(lp); q = re.compile(lp, rx.flags & ~re.IGNORECASE); out.append((Quick(q), w, lab))
         except Exception: out.append((rx, '', lab))   # keep the original if it can't be converted
     _OSF[name] = out
     return out
@@ -208,7 +273,7 @@ def old_signals(text):
 # or that AVOID_TOPICS already judges properly (politics, religion)
 _BLOCK_OFF = {8, 9, 10, 17, 20, 21, 22}
 _BLOCK_HARD = {0, 1, 2, 3, 7, 12, 13, 14, 19, 23}   # get-rich, manosphere, crypto, manifestation, conspiracy, MLM, AI art, betting, recaps, reactions
-_BLOCK_NOT = {'on chain', 'over under', 'over-under', 'quantum leap', 'quantum jump', 'cabal'}   # ordinary words: a chainsaw, a woodworking joint, a TV show, a game faction
+_BLOCK_NOT = {'stock picks', 'market watch', 'market forecast', 'watchlist', 'on chain', 'over under', 'over-under', 'quantum leap', 'quantum jump', 'cabal'}   # investing is welcome (Dec 26); ordinary words: a chainsaw, a woodworking joint, a TV show, a game faction
 _COIN_TIP = re.compile(r"(?i)[^\n.!?]*\b(?:donat\w*|tips?|tip jar|support (?:me|us|the channel|my work)|address|wallet|bc1\w+|0x[0-9a-f]{8,})\b[^\n.!?]*")
 _COIN = re.compile(r"(?i)bitcoin|\bbtc\b|ethereum|\beth\b|crypto|dogecoin|solana")
 def _hit(rx, t):
@@ -223,16 +288,31 @@ def _hit(rx, t):
 def blocked_topic(title, about, keywords, titles):
     """is the CHANNEL about it? One ordinary word in one video title ("tapping", "first class", "meal prepping") used to throw a good channel away"""
     about = _COIN_TIP.sub(lambda m: ' ' if _COIN.search(m.group(0)) else m.group(0), about or '')   # "donate Bitcoin: bc1..." is a tip jar, not a crypto channel
-    name = (title or '').lower(); own = name + ' ' + (about or '').lower() + ' ' + (keywords or '').lower(); ts = [(t or '').lower() for t in titles]
+    name = (title or '').lower(); own = name + ' ' + (about or '').lower() + ' ' + (keywords or '').lower(); ts = [(t or '').lower() for t in titles]; money = money_channel(title, about, titles)
     for i, (rx, w, _) in enumerate(_fast_list('_EXCLUDE_KW_RES')):
         if i in _BLOCK_OFF: continue
-        hard = i in _BLOCK_HARD
+        hard = i in _BLOCK_HARD and not (i == 2 and money)   # an investor who mentions bitcoin twice is not a crypto channel
         if _hit(rx, own if hard else name): return True
         if sum(1 for t in ts if _hit(rx, t)) >= (2 if hard else max(3, len(ts) * 0.35)): return True
     return False
 
 # technical / finance / legal people Ritch doesn't want to edit for
-TECH_RE = re.compile(r"(?i)\b(real ?estate(?! (?:photo|video|shoot|drone))|realtor|mortgage|accountant|accounting|bookkeep\w*|cpa|tax(es)? (tips|advice|strateg\w+)|lawyer|attorney|law firm|legal advice|insurance (agent|broker)|day trad\w+|forex|crypto\w*|stock market|options trading)\b")
+TECH_RE = re.compile(r"(?i)\b(real ?estate(?! (?:photo|video|shoot|drone))|realtor|mortgage|accountant|accounting|bookkeep\w*|cpa|tax(es)? (tips|advice|strateg\w+)|lawyer|attorney|law firm|legal advice|insurance (agent|broker)|day trad\w+|forex|crypto\w*|options trading)\b")
+# money coaches, business coaches and investors: a passing word about a house, a tax or a coin doesn't make them an estate agent or a crypto channel
+MONEY_RX = re.compile(r"(?i)\b(business (?:coach\w*|owners?|advice|strateg\w+|growth)|entrepreneur\w*|startups?|founders?|grow your business|scale your (?:business|agency)|agency owners?|"
+                      r"(?:financial|money|budget|wealth|debt) coach\w*|financial (?:freedom|independence|literacy|advis[eo]rs?|planner|planning)|personal finance|money mindset|(?:build\w*|grow\w*) (?:your )?wealth|"
+                      r"invest(?:ing|ors?|ments?)|stock market|stocks|dividends?|etfs?|index funds?|portfolio|wall street|s&p ?500|nasdaq|earnings (?:report|call))\b")
+_TECH_HARD = re.compile(r"(?i)\b(day trad\w+|forex|options trading|lawyer|attorney|law firm|legal advice)\b")
+_TECH_VID = re.compile(TECH_RE.pattern[:-3] + r"|rental propert\w+|landlords?|airbnb|house flip\w*|flipping houses|bitcoin|btc|ethereum|altcoins?)\b")
+def money_channel(title, about, titles):
+    ts = [t for t in titles if t]; return bool(MONEY_RX.search((title or '') + ' . ' + (about or '')[:600])) or sum(1 for t in ts if MONEY_RX.search(t)) >= max(3, len(ts) * 0.35)
+def tech_topic(title, about, titles):
+    """real estate, law, accounting, crypto, day trading: channels Ritch doesn't edit for"""
+    title, about = title or '', about or ''
+    ts = [t for t in titles if t]
+    if not money_channel(title, about, ts): return bool(TECH_RE.search(title + ' ' + about[:600]))
+    if TECH_RE.search(title) or _TECH_HARD.search(about[:600]): return True
+    return len({m.group(0).lower() for m in TECH_RE.finditer(about[:600])}) >= 2 or sum(1 for t in ts if _TECH_VID.search(t)) >= max(3, len(ts) * 0.35)
 
 NOT_NAMES = set("""canadian american australian british english scottish irish welsh german french italian spanish mexican swedish norwegian danish dutch polish russian ukrainian indian
 filipino filipina korean japanese chinese vietnamese thai asian african european latina latino jewish muslim catholic texan californian brazilian portuguese greek turkish swiss austrian belgian finnish
@@ -358,10 +438,20 @@ _FIRST_WORD = set("""al alpha angel art asia august aura autumn bee bell birdie 
 glory grant guy harmony honey hope houston hunter india israel ivory joy karma kenya kitty lan lane lang les liberty london lore mana maple marquis may melody mercy milan min mint noble nova ocean olive omega pa paris patience pearl pepper phoenix precious queenie rain raven reed rich rod rose royal
 rusty sage savanna savannah serenity sha silver sky soo star starr sterling storm stormy summer sunny sydney ta temple trinity tu van vegas velvet venus violet virginia vita von will williams willow""".split())   # names that are also words: "I'm Summer" is a name, "Summer Beauty" + summerbeauty@ isn't proof
 _FIRST_NEVER = set("los america an boss brain carry china cookie deal december desire do dung easter else era fairy forest friday german golden ha hang he holiday ima in jam january july junior la lady le legend long love magic major man manual many marine marry master me meta minute miss moon my no november numbers october ok one page power price prince princess queen santa season see shade she so son song soon sparkle spring sun sunday sunshine tequila tiny to tuesday un una unique wednesday winter young".split())
+# 21,000 more first names from all over the world (Weronika, Sinem, Kacper, Faisal), from the open names-dataset: common in some country, more often a first than a last name, and never written as an ordinary word in 76,000 channel texts
+_MORE_Z = 'c-m}z3AW<86697`!ovgHT8_X13lE|^K$+EdMnsyb-`(fDck2#-Z7G#wWaNJ#T-Lcg6iqmk>!IiZe(2NfP;J4!8`2n-_E1fS;+YS{6c6PX4^=vp`A{y0D)NV7j)!8gx4-h?cnKGKRTIWTX>W{uI8?K}>wc*6dO4Icf84?+9nQ_6xP;k$vmHwNgln57+)3ZJ__^v1Rez}MHcovyoEE#O(<gln^}P*aI@E1w>@&K<c}UHnPQAUbeuO^Rd%DoX>2RLXa5&*hjX$383H1;j_VRNdyF)#NcCh<A@oSAgS7Tl$d)(04yUzTheTjUj{pJV1`GsGcKf!Kq?t^{!9Pp35y0J&jhidKZjt^&B(R6J?$4`v?p|bDOi1n%-;S%hZeXvip%OB46yU|u6^4hizjr}&@V!8)iEF4bw11?tLfhw-R$^JA1JWquuC^Hv=f6w->-455omezha1zgYWW59#;sk8M7`1IN@d*)i$(_Op6FZ=a8hnww=9v^FAI~e$+EAHPu?Gxk29>DhH78hK)^=0Md_-wUbDq`vXuT_7CHe4WJb>4sFFQA<CCO<{Igtv**n66k|la1+6-h*wlEyL8<@6u@EI0h3ITj>v0F<n!@ZQG}q7~c;?8|*RCBgVyKWx>7MA8gTIhaz3<or}G^Y3&Q&Zy%2xv;WIvLfa?%{DHr^WJq-C;}u6?v1?!-1}ux6iY3{X)mCTAi=89;Rb{(Mv9J?UjQ9kT@ocZ?vR$UXg-?&uVIOF(uwPGk#>M8?*e}*g=<qc5eVwpXL*)8UCW|SAjEj%>%xdoJZ3(wxr>4YHn_OnQvF%Xca{|tT?SWmju{FHg4`mnZD^4?{GxJ^LYQH=b+dQYymazB)`!w6w!|@ufc4tK!A=q}Ys<(SS2Rpt476<np>;y%V!MTri)h<T6nTg-q8-K5{Pq^>Z{;|)qgAQ@{;LTIAkIB*#P%X9!CeqwI(-_4in{sK=yi!Tw1}<r~JI7vpHAUIkbF|Sulk#B4(*9uoKU-Y2nz@A#4O@XRb+){}?Luj>C&?pzoFQJVKDD@ykePuWkGGX}Ic!m;<a3#!S&C#^VUJ)UY(ivr+dOznWpA=kCCFd4Gc!PO2J93R?L;+bukW!ykw+VH{R(qhY&Sl3{YNn2JuUX&`<3w;+j%HuY`4A5cBL3`Vj^$T?l|{1JaELLVl_?Zt2+*e{Z!jRV!Lr0^_c9<zut#ahT`jRg?b#JnGUCsx+{;iC&k+?TWp7;sh47eQZ1&8U9{gWhvUs&cf&ds*!8KwhniU^-+Ah=H27;}I>26me~LWL5Cpq{0*hBsxU#)1QU&6<ZQpS$?V0RtwsUqJ=!dbf<6hWenBd&QJ@%&g$_La@kIfm@$pr9hOTJCPZs2K32jVm>IMQ}kl_^?CLlJxXeQ}3fs#B+z6;LI^zA57tObUzMq?ha4L&Hp5;XZS(YOTHfV@Al1lx<O*?ZZzW$lGckm?Ksna?DR%An<2<?N2_OGjGTi;Q54L+Ctldg=F^)$(be`FI|<V0rqi$W~<X^A6?_^Pz`pK%@%_;ptwdHtTe<1S_e{VqG@Ncu>~}#tfy#eThA@@^V-uwe6T&S!LGovck777ANRi(3yplS;$)v%lX?5>5-&KKFwImz7f6MfI2dgzQz;_*SW{D_Eh<*2<a%S1BKEw5g0!t{7gH7{<?uP|b@n&2=>^X71>(yOfJjpX^cya150106jd-+Pd-7Q41x9s$c@1}ks@CjT<Z+&`cqNrE?gnB2K{h32hr=WlZ&<J{ys>KZcNEwNJO~~r@!+0j>=q6dZp2p0KD~o1z+VaUcLKFQy}+vT_jXulGwpXc%L^Q)8CP1NnWZ#L#7ErPq@(`|x`ml{t!?;2RSZceq43LmI~*TygJ9#}y%kipuxX3r#_Uhx2MqMoS}raZuE0{_0F<^u$IiR~_v%cgmd|xgmw3eoCn(;<Ke`<7E2v4+<~U5|W<~4`HGjta+gY1nO{o)Fn236Uddbj+xU+<Z9`hvkai-<5zZQ?k+p;(K#zHNureg;vQ66X>>tbACJn_bb+7PR3`{eRIa}~|RnyoAoPZgvPD+=>kyaOIE+LxnwUbaw>obnRJ50<)lXu0mvxDvh(lvih;i<KVkG#w4ke}YXkk+;X%W_kh1EeOwsNj{v}3l3D^p{1*A>!D+^*d<MI*!`bitWK+hEG;lcBRAiyk~vTiKOUpCkM_>uif6hc6X6+tfhmNf&#W6>r;<Ftm4>COX!@`|Zo_y#l?2&M#e`*e<I6^0%MOmYTh~nat4xE>rf4i4u=oFg(lr&?Otc>h++FTPhWV}dO+Cw39UHskkDaui$$Vz}Z$A8rI74+bKjd*ZZP=)KgLJ@5!8N|aR)#G?-;8Df%*@?Q?^Mei;lRO2j@09lxZk$c%|z$OJSO;MnI^2F54B*~Uao!1KY=%N#yuT=@T*@76!LudfpWtggb7}wZ6v(GleV(4_55WYwlzUpH$&yal9-U2jW*jKxp^?|G{RU5Gjz6hGd36YJ~r6TgkyS-(}GvSZ3-jApqlvC8U6-@u!10_4#p=zOgqF1r3F>BIXG8bCgBm`XEYi5n#%&uYl^0{ZNp54qdbS1x=%X;1Bj!Tsp<wC20iC$;^*?<j>yyA03$=QQ6(MLmVPx}180475iemUR)%z@y{OTvH@<vm*=l{L`GT}zxFgd;muS9%ed0_1+L0f4z^jqb7u0~3hWC$;iVd|qcEkLxv7wRVAEn;&9ey`YNWSck4h#4AP{g{w#}|4%+ppFE@&HGw+-4ecdp!<f@w6wcquU-+x8}4|++-NaWRa0=aRK{P-7RdQwSw+$)Az1$;5UAEg8MztF)}ZIf|-DDnv#e4l3Ik9kSGLxS~nRRp5=GgMw$Vbd+t*4xj^}p<}w_PgSm4X{9yzTh!bo#=g)pB2X3cHY=uAL{&04B>Mumgc9d~rO^i?Y7m-pg@2Z9|<aT4L@fJA-6~n<ROhAH@a<Y{^*#cI7W2>!)iCeIOE#72nJ#A2i^r9G*MY#J3i`^i_0RP@1o+wR84GGQLOK^jq`H?@~scP{dhzDW1X_9bU5ZF-057iZWi%_P5t;S8;WvFlS%F8DlfQoj6p(>rCiJ`9jY|n4nH_?(KD#&xRojvnwrDL(myF##)B;*e>g|uQlBp5D(sW?PGcp!OqkpB$t6DFF0m%M=D85oL`E1hHbx%6ptYTPAT$A)J4$WX#mf-SAx_u*`ddW~3g3u`AhrVCtnc$!Uw?*y9&0kBQ8N34}`kwXk|>%%%p@5!mPBVj>-xro7)r!7&njSAFowiEr_o;%WLM`*C*@=V;ONTm_s*2#n+dOXbu%GdPn!*#FyXL5a>?RUQre0*?$GZn}Z=%X%j-gA%rutz;VOk+dlpmRp7edJffiK`n(gr;!1%n~+uwzApe^3)wQdyS~fLQ{x5M6T5nLGMzjK->}CSMxj2<S~(T!o5NFpR<%3pNNj=6tHe)^dchKD#pNw9cB<=oc;9RPn}dutt;dI8QXq>gSctMu?-Bt&isQk6A$YdW`2a<V3(>_x(IZ0PYKrg+~rw+flTxYMc_ev;sb((XcMZg#LqRKr{nRmvj>4I;Z3wy13dG7`gl|h^=}5$xE-h=#xyhcMlWe4OfIgC>^j0BbN!Xg>uu*x=4#p!%~(MDC_7HJHvHkkK&-~y-DRs*BoHH01vn^5mzdkbZNh=ia5k^F{C-APsfmUu3v71J%`R_|HW2#><$#lkFkq!mH2MSRsaj+bX&32BWE`hzg_(ouqaOy3*j5K85PCokx{{}I*soN0$~?ifF@0-?uoz5&5tejtHK1I%W^letlq-67bxK&|4|cz{1Bc9mEoGdL4#M)#NKVjukf~}mBZ(t&dF09TNxYi}fT#yS37#L}3&hY4%`8PdN3Oc<PG!#Z0?~>{qW&;La!Zl%1H7Os4hzL6_Dp$Up*nnEm)sMgwkWeXP57j0#5d90Dx5ujR=IW%fvi82u)i4z3P__Z5G-l;*P|-mh#!6@rYVY<)}kM9I^hPTmkucQa#cu(Xb>*_3Tteu*~5GyKC3A;a0om1BVl5Zj{d5-A@le^Onz`&Hd`N@*6n+Ocr|!^cNpEXQWWqA9+6?Bx%m{6F>c{9QDOMG`_cAb<*&>SoZ)9Zs5g*Zv9B3>K~(^egj;Z${nnr{m<xk5heyOocrzQbK4`#U|DMn}NDtryv{G!vTVb|^i*1zbBRjuca3JiPkBbElI2O{5klo}lUqbhej2A8V4i>N$%+t}sTo1=*=vD-Y(}KM0k9|@c6XWrSSnv&-t}ISrAKfSB>@u^Twh>5l+dpZF%In!*mkeWdMrPpY*{%I0@GQCicHQ663|Enmg}q4~A*+d`kit9jdAQg4aD*S$n@s%387Xf;hy5Pja$(FSY^MG?esAB5$XiHf{eg?l`)c9Bnsq~J11D#pe@VXy9^Q$*Jj4~tdJRpI!!$l3H4Y=OM1dWdBxYo8GH8E`K`Dx$piYYNL2rIwTEc^`-c#HU+JE@+p^bMW%9Apji30iuCcKuAlvK447IQsrSed(=0muyYxq{mPGxvz_AaE`JjYSyENLK@n8`6GPQ$$E!H9<N&+Ij8a-odipc6EP~Qhe;s!#iuFOreYrI_s45x9o|vsvSJSSll|AGXHU#nHz?Nr-gS8!~TsX<WR#C!tvgi8&YD4p5@3C5(*(J{N9n7yYZh4otzze@KfHCM<bl=dX!_tJS<`h+H*PZ_SYuMZ=;W^umpaLIg8C#;WkMza=!=FH)eb8QyNwV1hyvUbx$5w3#$Ot1s}@54;tJ)@(+$g^Z*=5DkcAz9MluqgP4cda0yDet;O#Z`M!v(E__T>p++u_9EQ__!fCSD(1MqVWuuWvyG8CLauUPWjX|-XjRRCp!uJn+VLGB*?6HxySv@bcb$oe2A286Pv>W>%HC4QHiw$?KVK9S4G8A%)AZBD7^;sDJA1YJpZ#u!SiN_gt>q*Kz;;26#*1~Wa=-or4kd9&)xFHcqkwYr7k8k*c$Y~YaooR*kgM;I0<enP3-Gkx@80#mp2R&WQ!W75GJF*Y5bCkI8B{Ey3cGV&c)H%v{NnY0*!!1GMz)7M532Eu^?3A0|%AIsnJXF1OIqaRZ;mAGbjy@ku?+P)2B6=|^gTzyn7>d}T#d&R2|3Zq*p95zQ(TzPL^En$!wo#c?g<LIiXb4PDNJLP0SCJx&id1$dj(0IYXHLwJr9B;7LH)pfBL?AP%{U&vL+}G&;)%4&o;RKMWU9#}wkqBN<NQhIk`cOo15s9N^o_w`{BU-3a%kqK$Y``iguBo@7AuyLl|+bw!sGNCtA_nKF1R%aJ98$bmkgLZW!*sgp-9Y>S@_lt;6T6~F=u>2Yy-0Z>*`S$R@6kJv6U|3jS2=ET0rN+yFzdi8Qa+Lf<WBd&U~ZVJSfU%1r_$KlW2Q3n3|Qgq^GRh*1dkRpNC2HJq3}<4PYG#eI`nCW+aiphYtYln&hDBw8C;9*9+`~odo1B%m<{hp_h&%fN~~OU%3B2O3~RSFtDohat}Zv9TX&O?o4dYi}GHFpD;5}D>}dfdW4%@`lcS?VPGlyJl<as1((T{F&xrS?$SyxsrKaP)faN`SaYVnoF_S9^hWB3|4=M>qC@hw(_h=O|3RL~_U7DVq)lEBh7F40Y8L&8LM~(ejK{D$WLbfwA*8pVSRgSo_nJjXXc!zAY~BkySHgoDW0b2knbglr>^D5%hvPd0hTu$1*?P8vU1Vlj$i$1K0kf*<X19ba`@*WVQqri5Ab41j-<Vh|J^qP|aap6qu0SgfkcoiGPlJpZeW;D71l19g`*~AmBn9s}_;=42^^vFnTpTCI9EcCI&9Jrq)Out)>_!uOA*7RP;3rT;c=P@CYg0kR4X)@tf3PO54OloGA@qC|EIf~7RN~*P7sIHP)$?!dCVGWO##{Byk%7>+GQiAi7u-bAVCIY6_XSmS+YeQ2A_FhpN^Q|_O)HJsOzU3gf}2@+i%YojILfG^_IROdM$41rExt1h&7UCkV~SYy;p4{w)mA2FfKFMM=i*&Oq>Umg7I?NnkySaVDtN=Q7AmB$^4uzSiDQpw2ieNct|+)i(E%s$jS&OT3joqZDu?PFmErt>A6Blo{m<X(*0(0Ws@%#8;%`Wvn8R!_gKl?4Ve-FA2p8Ne%)053fTUiFT=b|S{2Rwp%5=Olc$%2Ir4yXIl7T8v?y+);-dMod`b`#mRERby2+xo=1vPs%J41~z6<sIl0o=G*V_Uox=>|B(<{M+D>kaQ^xlu-LQeoLkKg?x)lB`IH+o+gkUWrOzq_8A>M73?)5xDHDa04((%iKo9FSx)1Z?_GAHJOlb4*eBzEAn-=v&{4A6ih2NsbM^gbpHq5HY_SF{(Vi<3XjBcJ5E){D1pBnGNULg*vgs>OY*~om(5J&b;#!1dAKCHP`EsNoQC(w`WTB`5ug|QpbHBr5Zf&<dydV1$7Y6m_avlcUIaD~l%QpyK<|TtP+r1>4Ac_bpRpU66wo8;hVu;*)8q9&_F2T)C`WEy&xXK>+5D?yx&z9C3Bw3OjgU=`Zcn6|8MD7>yt5d*;0Rc-8wcBR6RIJ?Zss8&fHIv~BPLj>f5JVC8(rgSRN}K%(&0BB9^q>Fp&3OqQH=`&8~7aq3Q#OA;$WKV2I(6hqbJx~R<)r$6McGkG4OBTLI9e;!(^`>7rKk}ppdVgXv!GD)yU_bMiw241zMwBXI6pefZqqb6c2=lsRx!vN4bQn#pp?Xw`rnjmsu*LNl}lgE0S=OiJ4WfvrW)k^+Cb%c$u+<#|S@?2?fTDX8PAVbPkHaSdMFI38!H86crl0>)eLtq56}6wh)Z35^%*1FE<b1qBQZAk<hxrf<hrP)xY7?Ldjl{pD$s5kwfsCR&|pq(KH7=n1Sb$PXo19uh`=ccCSGZz@z~Vc$@_IQC^PqkAeE=6KGvn=A<n^SUFN(k5}43$ljfKyfn59S|_+rojFSkq7uXBsgc<<i$GKsms-`h?aFK<9G}6CwPH!U9%tQ*kg^Q$_br066T7e!X|j1;<UYdl=@xv8Lv^-4ZT4fe@XlDh5flKL80lHu0xh}MaC%gOndIJZh8}#$z&FBp(Maq3;P^1wXq4Bs*F&1Jo%Q0$0Q4Dw*`fPiOil7q-6qUY!=Tr0s$uy7ad!R4$Wp>9WLP`OrA_TBD>3)s#SDlE(TlD)Lm1>FBLNeUnd_1$H{0$8dA6VS@Ux(f4A&AFd{#}*(G!km?i*r9E;Ey+KreEgaIXu)V?1k}$BnP(l~Krm{7~t$E&_B!HR<pxi-dx0n>SD2Frfn_GANKZ(E|#11|wf|ndBD110-g>S=?u`xe%<Ei1?y){O}(XkD))fUjyZxzS<lvG#(wa$8JAZ)kMZepI|rq?jpdqf39gi`|yi5o;DtZq|yz-cm@zenS8=KA=NwGP3aula6yTT{-ynPM&+!0sXRHid%kyKAPtuX&^O}bP@-I)QI%QQBRF=13EgpMMpo;gJr?5jOl&&I?8w|`MVwCbocKuK*}(Ofh}VKMJX(Z+r~Q>JCNOPrr$TtcdsJ<Y^<0N9Q!&5|iY$xD3)2cC^KC8;P_@C43_%8lCGb87^J$N~4t$9YL%sV^y`V*iol0hKR)>r*(Z-XO8;M)X8+ziEJ)O`VYlQ_y4(<dO>mG&CfcME$E?3U9{yKgVv8z-sU7{u%lTrufJ3*{Q;oAKCt{t^j0SIxeY;f5UN{8o4g9PBz!AFOKG|}=sOahb(y6<bAsH%JVS<L$stDVu60&{`CPaj(ljpHK#5k!j`9nXQgs0q`VEUtO6YHwFQnm}#9-I)G>d9WqA=ZC%2WDHWsgG!Cfybg6h7nFiEtyKM96SL@Weo?&|-NVRmsDscqW0M>gLd-YQ=%eQwOdbcb45PUs#~e(znQ)H_OM{;;Oy>)?f)lgBk`YV;8Df1}_1XbhR+<z9i}V$Gy|E8d_uZq1g&ozv_u}i>(<60na{B}MZCrWme?CpSV*>s7L->a@!MMTiT9;XOmM=I~5!W}5Z0V_@nKuT;l}@Q`B8m{XvoCM+&-mAY|7<!n1Y<NZk3*iNtq7dL*@0g=5>b#oD#Rc?{|f!OYw))lqeLJ>rsHdlXkz#eRH|7iEpe2|V@?*LdrQ5le9*opWJXoesK+h?lY(+Wy4Z=XZb(j?iT#H?0LVMzX<2#zqU+hRJOx<BCG;x!ly~MWeiYh`f3^0$tjL-_f-;s8A(|%vbr^ce6-I^&R|3eOB`ULjV0$~lv+WL;M%t9U!l~(zepE>eX3_Qmcjk513v-PVPNsQ4Kk$kPzHURh(0LF7ohd3iDFjr}vEC?GOvYDxa4-dWkPO!&zoqGkgHU(~Es8e_Jf3hxegnXSk05dajM1T`4AA?o@ZE6=$ZMKz;*n~By{HF=Hw^^bDSb95jmf|Tuf?gZxx~MMAKj~PFcv`I*QNoJq6{Qm+65Yvdk|S;!=^J~+wGZ&K4SCd!w<7jr#^k+(kk&2{(kC)%s=up*GN-}nhYQJeow4QI?4&F`ygPkgVR}>Asm;PvQ+V%K(k;MmbjO-TOezy1vOZBz$;S31@udOZ}rgo^ZvZ?l?kzjVtI4VFHpyPT=VWmz<}^&Bb1P_F%%X`&dPKWdJSY%f3u&C3wC-yqK+w-4o^m<&LdjVXC8(AY#|=V!T>bxb`Zberf++l1P@X4ks<oHP`%rEWvJM4FKPi2PMZpf(!@Ze5FZN@;;!LuhJ$uTm-RQ0C#w$HNq`vE89I5UOT>Yq8Y|caks$Ju<RZ<g93uaVfWTrpvqtM5Tcg#q$8ihr2+F~JK*W5v_4)4_aLkd~fMvQ6QPh~A%?S><xohE%9g7}qHFhLW`q;Zk%6MV;3*knlvAD(wmaxs9r)pW!uL%-E4*}Ew3S??@GXEbB@gSBB8nXBF0nx4L52PlWL04LG9fV{p<Gi8{mSiJn&1wMfh?H^kK2ck&usgT`ZUM1TC7TmIb`p?|fH^k1XqPB*8rnU5ZwHpO$5{}cq|%q_eSI8>2&p_=t`}6jXCk83D+{SZ#QCN@W$beTQWVu_26N^Worp=X?QO!Il0mf={>Kc6S1}J1=_mFAfJr;G6O+U}LR!;~ePYe~3z6<oOOmqzS6%>*N)8#DKY%V<<n3i$n_jz;d+cX%2pwunvu{|<BpkA{CUnIo2J=s@$oL-PCCm$MnAo8B<mE2#^LiC<Yy6866kc958M>@MVGV-8`f@=L3|!ovKnvlTkVg8+!n(7$1m0DZ_fP;nJi-f;29vJdVeLKhfaY?2nA>9)(d;m*a)pGMU1M2K5fp2C!eLE>*dZu{!MW~uzWhSg3w|AMeOVl@QLI9fL)qFp3*ZV%gkiSEBdozh*b(|Tj`oCz0!)&iDz7L+!yFM}iEgl(z(-RjsJ_90Y8&<hR5XpZRpvo1{e*+d&ZUIjE@EIj-bV0~sbq)HB|JuLzMXcv_85XTx+W4D!fpOG9_Xs}A#*Nq${Jy$PS5lX%$ooQE2N4&N#zbD(ku|W{7RD^yAS51;A&=Ao;VE@1UPYCVOkVGv%v|UQWLWQn9{<<LcI6|SSbh9!jJqJ5dyCBY!CaQQGE-PUBRMlgBnFXk=8E|nI~~l<BNRm&U7Vezda4o;z+d2G$2GODh#B^JfpB9_!M-$=;Mf5V|AyT8(HFVVdM)ibXf20$aRX!0&RAA^v1O)!9WX`%TC=M2~ZrEL1)ztvN;0Blvw&07zkWeG*Z<cfU~XuzjrV=W`i#gSdIa%$vDX6XyFb+bUuj{$q5^FaZtQK$&ZvfdS#vC%GpL`I*PD5<}LzTDQ5Pg2)N1kT{){tKL0HB3g^x&%xP=@U&IZS8Tay}jxkkFs2(uXD8kbAnS%wfdo%cEXV}0Nh4O_0v+XEyg!w{D*a~2i+17=)P55}-lpLg5a=GBznINflZpS&y`6>UI{!emzEvxmj&}w{AJujLC&+Ln=1=WV6{$kTz2lNbN{ft7~X$LX=g6bvayd~g^i*vpSgb!WzlPBN=pDkYci-Ln98qxY@;(01+Awy1PC4iASLDuc!JwG3nC@vA7wR*3O*JoLaJ0e2ugKHOPCtyC!p1Hw?daXvaLN>wGEzfLmZ_vTfst8^%n9J|C+gjiegxiab2HxnN6l^Cd1Yn^aqE21fO|Zri_|f9I5Vqaxx--%Ov*Npj$%~2oAm*8bz05qrbj^I-&76xStFUUfXxjCJY*V|}OabSLh<ahXEvAHhVq!DApp!CTx-?MHwZ*_76s<(#b#oXgFys@`0aX9Y@YqK&Lz;5aj*@JKwe|-Srv*Kv;ZCn<rXijPyBwLyn*r%UJ_j*u%F_$WJkolaYuLvQN6UP{Aa?=2e1=Xk$=QTeLnqEPKJCo}Eto4x_?Fpt3u2he?1_9fr~Aq#RK+KWhV+)=Of<qhPQpiyNm&|52B4R@VS#zZ>4}G*g)Yl@4TJ`t8&+P=3)J*z|KT6}f}rb&NMI3MDiipkV2Igw6|PTAveFc6a{b0dDKPfzA`CgJ;bHmS5%PX%$SP3%UYT6MDXT}-flnVtxxibM2oa(e*v@(Z=<PU}eDn~5d8T_$Q=ZHvf+9gCs6uMLZXsQeV!(NSnBqBQoX#`*4)B*BCV^}IwqW(wlpnIM7GA^sp{HijjfDM-id^ko`6IH7rn)1G!VFjL8PP-w#eKoItDGzC2fS2-`V9;6+d@>4T?df5SESt#1h;auxO^jC_#HlW<hOC*A)6Q}MuPXk?-hovr!Roof;k$f)6gY}Odgo&{;vtBP1`$wo}{{HSuubYuCBWg{Y7wK{wM>39K-FV21&)ANwtHEMLr8Ezf9Hwmf=t=I<v&i0eBTB?)d6wq4g|ek%IS}qST+{-cW1_ahSs2o(19H=anUTy!6EyHp>{qnXgO)3KG((+eInJY9{IudvI3yiAipx;LL$rW$0Ai#J8_NthQ~C{9hE7+*<`2Z@%srw{I#ndmVQALJLo>j@2@1hn7iiBzlC%pXfre^Sj|Y5jw+_MFI294CI>CII^f~qNaC<F4on%KJ<|QK%RpG;Z%2^46v^osPg3by5+-GGGGUB41(iX<;t+mJPQQG8q5Y)7`Hg0Kg(<vBhPEwB9U4l3V%c=o51@c9{QYQV%e2Tko!y|J>qNFQfz6L_x(PREdpE7LVGX-=@7aQDULI%zK4blA%NVr%0CI7wWd2epDG4mOc%9*2~Ktd5skDk1&~I^Dy}_ih}>;9Ih9kC0bS6js1{^o#k2bUajVFxE0>wvB|@4R|1&;uc#;RLhvFU8zsLwO?(ZPG0O1XdLV`B}C8oNNj;>jKLlWR_TV*~=Vi+hSGi$v(h9FCj3(6z4I$9v2a@ZqlS5B7}LN~MHXIYdHwD6k@A8_B4lmPsQT^TpWzII?}=#yYs6O7H?Xu>5fZtS;b)*~X^@Mw40BPby^Ov@p+wtbiP413vgi3J~hfkZ?7@RhKMdp;Bx-AX1Do(Fnx9v13m@15i&aGsOA7&$jR(7C2<lqMUMH~}68JDWGJvk}@pgf<V_Ga@d_$nIgpJx~=pOg{q^3&*Sto_JGb2*|1H#QH3IikhGhke@PtQTzL=)vfUeFPIKUNR4b2o_b+DJ+V5r%}%(0k`fThi0<qnXz0NKXy`%R@)+L;Ns)Sv2m~L|&lv9S%DUamY=T914%zd*s~5@;>D%Zu1A@p!Q?{Ef!thUi7XG;a{0wa%NOp$aO0{}JNDsaNp$*``vHA_PDL-rn+s(V=kFHDJ$}}uQgOy6gp&OM<3lezM$!37%>G4=7VNo$<a>s6tkFa@#0LAQTQ1R<T&?d2_arnah0NCdNnFSwl6xNXFvGMP(2s<M5#n3KO3-G+^V9X=hs;@6*4{3*BdK0mYJySI04R?GWQPo%l3KcHWB3ALDFl`E7W`}5O#Lt*zF*j@l9F`c`3k6lKd#BPdtnokiz(%koK+1{Fp`snsunctthylR!=6ikEu2(LDGLne00P6#EoQCV3y+eiYMEr(94^~ZxMT%FC@Pj5FsnawthGUGE-Rc&d9Y7Xl2z|nXvK57jY!@$b!Jx$vD5TrUXd9vbQ~I7IQNc7kC=P#1eqCVMWt1%|)7Nye;GbBZI6oqtIW#n!XQ9fN2&|Vj5`>R}OvyugjV}js&|OeIEoSdE%{s;3%0!9Y&OCj=ZK!(C^S#G!rU^_jXOexWyvz^=k9=k?HriUwP<1mS1s$N`iBmYTKXPKrW#e2q<;-5Vaz)T|jVtqe<PKq(Be2qhWtf;>e95(V{qq51kiLG0-vKAh7ju)6Jw5_jL_m{LPxAJIS6<1&@h!pjUP)V6scaM}0{c}{wjyz8^lEYbMYHmtAV5F!E1j_Hpm6~o%BcY^KB0#Pk!``w$L7HTNJf!x0ZR@W)aBzKqA0e-9`~3Dc$-+*=+%k`wfaIKQ=ah;ll8a`O&bpJUCH_tD6T@T^ukD!eKtti{J|E_#Npg2b@z<!52px#8Y8=mbUnkxtbVC<Un5!`fO$JHbnnzT)*-Nfw-85nldtr(GD>WaLby&ndmL(J$|g0avfHp{ix8t%;WKJ=Nsj6_FYirO^Qxo9*)7P1Wa&plk~LFjws&;cJTya(DuYCMzKqJ8-(ZPeqCa^^O`D=T6|to_)bwt>rJU7ll-bltWB19P2}gF*06B3&jozxH{;L|fVVc5a+nxFaJU#RuZh{aqgNPetU0pXx#m>xg(DA$wN898Tdhy;a%y4c|L}$s-z%N^Nx+yS2Cr6;u1@oSW|L6C!;G`(S-6dcujY8sPu`95!T>mY%RV#hV7V;PLyWrRv0OLsuwS>!x+~c_Spq^1TPk<;RUj^@SB^o!G=4UGdaM_C6SLbZ2br#{9!gtFz(bljg41;;Z(g09zN2I4)8(w~;D{_S6><%9r_H5l})`&mJRocC$E2g4l7w(V5$ej_?Ls@rFA0fat#kI1l3&xyG6ofn`sq>i*x5d&gxHD73qm6)u)xR`2%}wX!;^bNMiWP-%Z@4c|heA&L&8)xajaA)41b3r4C0?;U19vw(!D#g%iWx3~NM2sVqhU2y9MNJnV{l`p=E?rG{_tNk&6bI4Mj{A}cXz3+XHqx;<idr>JLYgiZ&ps;vpV4dy~A}!Dm!LGSgwQaCb<x61UFL^$7>+djyiska03ljyQf)gg9wT5*ledt(iA{vhH7u>-9eDD1*Z@Dq#$NR8z;6Ps9A4{JdCsY!uG(sqJ{S+Fs0S0oak$O_}Mg3R4hWL{q4=w0WXx~o~S0rRdi~Mi)ZzFLXXJ*g$-sspUqyRUMrdR%HZu_gO%6??45tOsqEN*jlYs>gJuZjc3(x<{3ggnUzCzhchPR?=BhC%44)KW?5$+pmdS9e!8=%7N407P;Q?J^0aULp_5t6N6kfHXGjBON#Uha>8*vRs<U)`vbsTvR&zh=&K>MK#ZgGd5h^2+cQ=pDZ*JtBDz$qsAE$H?nq0}9L8U%j%l9i}66bFwD@XkWji)c<jeOHrFuB%=1Bl3?U_U;1Ptv)?+5TP~Uf2pPb**c0J1<#$7he7)v61-jX<|Sdk+ix46n@HRF$=$1oaq4TQO(MqjZ&Mb#p$lUC+mQ;I{g4xpOfcO@vYBTAZLx|)uO`z=fied_p6#`8O8MR+oiZJ%A2MR$1ID;NYG$v{M0O(fqy()r<Q`xsXRJwT(ExG6g|P*AF^OGax(exMd@b0?r2bd(|BOnP5#+u1fU9T24P_C7BR#4Q(>(-!-OMeWya>h?=dxpxnqfDDSan{3*V%TU+%z6EGdeE+5QT__zT3A=1G%_FU@k)NRlS?+_+ZUwP(vUnq3GP>;9huNje8cf`qS>ckNzqm$^cVl+nWP-?rg$+xF{w!Q25}_Cm}9+tL0yvE_R~G*LcAaRnfZ|Yi9OXYpo;cZfJtB38oH}gZ+WY8=z=vMR{V5d+7z>KSkX!iF(P=L?p;b4m&FuY_G(oBIg3|CFxs`;N?dGs1@7gpN~cpEt5p5Mxuk2Xn_ZBn|S8LOhmJ{KIxny=fnmXSBe$U_E9_~iS<&7N>aZT#CcydB}9=Ty2m}Uianj!1<;VM?g}*oSc`f)%S$Bj8UI0m#Oenz7b7c`-l)n{51MJvC+5620*Z`k<U$J%lw{)>$Whcb-c|!`EefmIqjU64-N^W)rmy02Asd&;&vD@1d28h8bzmZQ;8VWooxtHHttkB*l#&VOsjp(iVT8<_D>(tt;vT88Qp1D~)t(|wI;qLoIw05Vi({g37G(zMGU&OUT|nSj!Z#jwmXt{xo<&c$V<3^i`jN6?{h7C4uTdqq!>@^nxY+Mx4LcE}?Ozwg+cpI?E+I`u6$`dN7@0Dt<$nwV6`aTfH&ElaGQNfhez>|1MC{i`Q9-DJPv`$3v|OzWaHpnBQFC6uEtVn>qF5lKEP4%cVD%SD?8BZ3VHTBNxC+@^B#+pdy~lf2NwsD1OA$Z(`9>kSth$5Ry)blTsE-tM>8zJmI`$oP8h%fH3FMPRyjQ$Ln~*4R89fHz+dJkvvCPkKo8;3D3`F7a(8Lx%<PfBNjl|2Z@ZDQ>!#fWYbjm;`&`r8bN$ApxSeMW#(|i)Nmr5Qi$X`;!D_pXkjbEm1NAFNnc|h#1jkp_B-ngQ~_XmcO&P5mIzZ`9Z>~ST&bz4dy*V<jIhcCNZknRhf+MC683X1HepFW^0aecpsy)WQI&_9{!(2X@Yx!*YE|K;vtkk+c#eG_=J5f{xuZ_5c*=Der3vmb3Wv9WUJ4SUF%-3dNf`45b=bF00nOxR<KjTJO>hVqgGNA;d7c}5b`RV)z2HKTys&~!r$+=&+RCdfq?X|MYa^5r_Ue3FTiNhB0iYGpVOuR01p(v!uS*W7?w`8?{rF(fAaHv;M-f3TRQNsA|=R4x^@NX?RRfocOio<Q0LEQ_PBzy#3;K+8~uyCHD;@nY*v!dLZTyI?F$RR*8rM%1~uf^eZpl}Daxc4Z6E7Fd)eFnr=IBI-lqJ(}qGO57SK28+)k8o8q#J;>3^yC1Qg@MK3g2<Rz8f%+vEicPKyTc;-li)+ie6v@!&k{#D;PoJo0GJV=Yu6dpIKH}A6>4SPKQ}{8er!b>O!IVcM)|}#L$9h%^HyT7ub?jV=K({mq4URAH&nALa`47FiQj`uVOyU{*uV>O#DkNEOW7Q_$4}zUVb<h2tt1h{AA)tw8Cp&kUM?{bpni}$66HxHMvyLL0%FI|X2ZZgj-@-B_CrauZc0`rRW>L^?*fTa@!mXZMK=QT1R-i59jmxohwNPsg;tdp}@#fzmVNpy71oH7u{JkOqgr|#U(ug?OuKCv>lV~1$5S?0HUBGuBr5}R67U=RS@&$ae><gC<Pkvgm`I3nZ=baQ#>l04JM-(5$wq8(f<^{)Z!wVo+ysvu_qVpp|3w#_XKL5J~^Z);-*M)W6(-6oBi|Vuk$eEfFI1GuDanDE*;KvTi3F3kJ4as$3@Hf_o0K-5}al?X{MH$R@wb3;KqdoCK!#@DwJ<F{FtFATsAV~?JqW#LAflPdv`QaN42MTB(`pGa6J4whkvpx=JF#IxX1h`yJVgsq2WqDu-Fhw@Sl6s5o+1j+wY@PaD*<a_4$LyT?r|tN$$3<N`i8v4lQRU;yYc>msWGFUUaFal8hCC{v!&Kt~ns#i$URb%`oFT7L29%Lq^tuZhh>5;H#tqIn&BFTOA#fE~U4*YPml4hs5!7rX$3tddGtT6}jpRk<MOo;n8_&A|<ioyj>MwvSGCqmsla*5YKj&{0OZ*w5)05azE0&W-C#kR}03+twQR2ZhgWzu_gW)Pqtp!Qx_YT<2=si;BRtbZdwt+1BY6a=k0sRC)$4a%?w5*}=Nn2)HYK0Kc=X7+podT=np*=5bEw3o>=z<evW6du*1tS|-Q|nL8RRz;BsLDdi+Ho6hLBh&n5K_X~0SGvkh&<N8F^r7n(&S)Kwabhms{|-w2#)dfgfvb&;=Bzn{4lqs4cInP`)0)sY*F2=UOy-SnI=aS3B~cnsq7tW-G94D>9fT!-O(?F^gb`&1ZNN<dYMp$tLk^X12R@8asiwfMnDA4xF^tln1*Qw*|b}v!fc4Y?{qe=%62#S?TLgJKhQ0}mTh9O=)@pf&7^re!?i<~ry%EynpxF&@@@yEC)DP>?JaMAfma~%FtLF;%Z-?<JWm8P5CQ1|`+Ddt6e>G%MM+w>0BWH-7mG*%R_KA%6(e$_a|2L13R3wi_Sk+0_)_?&!$3s_HT|2)Y61n)#t$p(ND$V~vhUu<h2+OVm&BIxg`NI0DXt~K*@T)NQcXl4vTci@<VQF|_tl8NC&v^8AL-OWjCXVwkgG^!-Mx9~=#f7CI+0P!wr_=ZbR#1NdiYBuu5lHVj#uhWYIkrH_P0b#4IF1Gu7UrET4~7Mb&3k4+Af|l-pnnoPVM-??hXW}J_SQ!jGKozW``n-L1!L)BPERr*L1v?SEHsThEL3g<9;BYbW_8W<hZZwnwq{uq7J(?*=VGY5*0cgFYTHYwM+az3s)X+!*AT+i}c!WtqgZxgE>&m8d$yf@UiB_)@T!65x;<i+g6hQvvU?)&kT>C1<^{eBoR?fvIUb;6D%+RTK)lep?J}6iSy!2=`A~sklBOD4=(tnOe{R&NnEO(P+J9XZ6lI$-44Cp*xQX|6hi&X+!qT}piZ;6ui2?>`@A&`xVs>A_n<DOr(*;HsXCZ0P?xf~U>_+${-VY)n=>)ybjdNjV((q@<bu7HAv3kL1&4x@e-jR)nmA0MNUr3Vi02hPz`BUX5;@)xUgI%`My-uSLc-S`o8va1k4h?&yNb`u&=eEhhb1B#zL3+kbYj<1xnmK|uy22w0dyWcweaC)6&uws!rKocWD8gV@w1S;`3mk*A|uUtojd1FwLkv|-VDxI@FH@W45%9Mn)3%Ud@xp~XEgy4@5a>y@PR$W$l^bgcR|$s<Xn)=$%E{2y41*9$ZWa?H1CHJ?SW~U?J8%|L7_tiI(uV%7#p@xe3R}+eYwchb_DrD6*UcSgSoSFXTLuq_fXI8<i1W#viM1b+jAF1waXsqY64mTC=}|l2eGR<K%`(`wuBvI6!9zLgGRW1v{g=I7<l9xTkPPlOa$xOD%)|oZ}9cIF6pR_&Nnv`JfjsY7pNh!kT@2-{F4c6V%&g^g;8-iWAo&<Q>>qvyM=xebNxD$1{=cLJneI5yh>Oi?)jzksriDYUAnXvl?k>)D0~O%9(EJJsy=MY>$gs+R)CTjp~nPE^Tz@X^f(<&HuB-WdjN6V{jD?*kZUB+xjI8xO6&l5>}Z_?Nvl2z!#VV$R-k4FmcK+cm{QWiNZXnq2fWS7ThWX($N@BnHBhfD(~ZOv7y(tV;Yc9UMc_=ptZx}X3{Y(%I}~0SdEugyH33p)ua?4bCOn*+5A^Ven6H)k`VGL4d=LP8wP~j6#6xs#S2duFk=2)0UARpvGz;n^1M}cyH$t3V<eO<2u3sO(EPLu(jQ}eq(ef<I&Qem$PiQ|BlTBeS%6$O~1}>-7DfGHll)JAi8XYOQ;-y6vZh*_;MOZek-nV%(Oa1}SijL#)5`mOBM!{WZ!g9hivB<u3=f#-fU?-fteyuYJ`A7rD`J{pAA+L7TkEry`Jt?oo+#ZWrk7ZS^3(|9m;KnF-A`A{k0?)$YX)2Va5O2=POsX!`{0l0nSiie+7=_TT^_*l*JAt?pfhUvrB42@+rZ@A|%fAfK4){%6Wk&{Cyals#yAjeyoCF!05_!IAGN!t(fh@IHhhASghLeu2>)A~<fBdBEa|%vg>Z$;j2Q&p<8MOakmcJelx&^t#YGT$_Fr|Td2ff`&=uF`<&Ooyup|OL2i689AbWW16te}*&lzotao*Sj<8feyYWVM|+Pc}}z6)k}#SXBx(=cz3_p^pZL3KHz%WZH2Q`^y(hn#uQwaJ^xSqW%hU?U-y%_eABk$>7;>g4(0g5kS>SL}=vqYN29?VXh;l^@N>3NI?~6#6)zt%`FKeX3lX53_6&F`;c#!!|udE{ASAf-twm(SlnxZ1Jj7X0IUB$FDYkqF78Mw`@mkGZl`;q``w3ul=i?To4d8C(b3;#F7-8ynkL{*?eGlf!><#XQOoffCJ+m#;{qRf%}Rv96X{n_Ag8+`@hgGXY^)H@sGaxjCj#>R{oI*Z6C6&B_#g!U+XzsST{h?Xday0`t1VTZfSqAi^W+YZX3)4C5KRrgjwX|!k0GiJ6`d_OoXGgSCdV|934@GH^Ot;mQ6bV?zAGAOGZP)mquiN=sJ%UePAIMsbhL1+ib;bXXpGYA=)*j0a(8Dj%J#&?xhKQvGD6_fa;Tu?gM-??&>ZPgT(b^JADTctpL<@#!sSj9ymzmBeB8^<mtGB?a6dlcbcg4@5@j{5C^C$y@4uK;MgbeW#F2eAD9&~)D1SJz&)IQDjCuR)dFCvdpIZh=58d`Gme#*zw2`hZdSr1&Brf8>ky)j=`UP45ddIvde?B7EFqf7|8cwDXaQUjmVbU?)Xd}?``+`f=fcOna6;dpuDUkV$dD=JTHl)6HJpywv*nJLJe3$Gv*=w6<h5?Pezu?3dJg~?eOAN?mav~Q4>Wi+jk_|qx-)N3^a%YU+u3MCoX5tgY)bsq-f)LLsB|7dbFPvcUVQz2dmL}?t(Ku5rSa&#QcPY=&F;ASB$H7jhh4CTEc+cM{Aq9yLZl;8_Xcua~F)I28A?VC5-V0eQ)LZ~GC^U$PJLQs{Zzu(!zKfrVPvcCy=2L*QTjM>vdg`5Zbd4Wkg(SwGNkddrKk!XZa^WL>RCt#n@m%>!$U4vgI_!5*M2168lH*AoA#AUw?IW9nm)p^qMNS5GhEz!{TP2WW!1I4Tk5${BRWMJ{{RVVd$$AnG%(@jrM-|wvEbw^WEpW}}o()9IbAyu1+nI}xZ2_{3P>YdNesG?l3B0;D2GgOOV&R=QC-0!n<f=6r&4HL1u+pO0d8$`;Q;?LyxDS-$N}g;SIntj<KiI<ciF6XFhuRxq`D$+D)QFsw#Ujpkib~EgfFV!=DbN>zP8hDng@PA4h!@Sg*mflXCk1A*N~N$yau`j6k7cT)^pLh3sK5pe^idba#Fqoc>?QqKr2AaW{2eIw?bVOsJD!x_Wofz*2g*oS9qO<Y2PxI(Afi{q8dLBb-=3*N1i0r_kh5YZ5Qn|7AOJ$oiK#r+^N|)}6^HO-eMJhCX)JZiYi3d_`$IE81B7ut=F=_Soh1^&osE~??mi4>A1u2Q-c&?Bb9Z;@HM%am=T|1eBWPk;?QMUUf97P!y$Y?*34?q98oNQeS}08G^I0$}mDRsEO=z>t(?HoNke#z5&junCTJ_B)uVYF~pnZf}!_2WK>mA1zOPFj%DLDP;__j^Snh|<`)0%Jg+pR~^ZM$-Q<b5+EDn!9uaX7@`gLzC0J^Qf7Y_>V@oIYDmV)2hTV*j-vV8~F}!AZX`X@L%O(^;!JVU*_2^Pbc{O(Ok5QXVu#HPd}g4T^VZ@}igy_t}R^2m=cfBN1#j(hSbZ&OM}ya4<Bv=q48V2D$kUGgHoI0g*+10r$Z&12_kGPikRgC;ZN+uf66iao8f%WPY;glVEfd1aD*zxRaceUMG_G9OyA=8pd4&w@Ax^V^t71RkgE*p4OZpqiFT-Y{ltc1`qR~93U{M_C?`Ry~%>>A$Y={om6xw`TS7@h#NZYNvH9xvwZnFnO;T~@66&WAkgAuuXHReQbMrdaoN-SnsA@UjaKq6mGDts!=XQ78WuFbRBBX#SuNWjQ|Tjt{Dc{|L1{k*BlvYB`-NBX?>A(t)8Eq2KSMWHvm~q!^$SCp8O{7FVT#&YIDa(>C^(y;YE+gZxox9?1DeaI!8#Vfx6l&7Su4Do(aSvIdX>Kz5ir)H|4~MeP;)`|ubt0w*!yLOp=({cL}DU9DT5{#;(YAGz@=Y*lT^T6(7;rj;P;HwHPcGM-<2p<@*oVNZ9`R84T#i1y+cGed`u{!l3EbQJ*gT*+~1cBR~3cKO8Y6RBXSk<^phEX&SPe%$<w?rM>&AeYvrg{F;I8{kQ0(eCoS@>MyP|b1!eQuw-)SN`^m%D3yyR0Qn-(t)^?X!JoQu$YyngXa#ZjB0x$-fr>-2jQ2jwBW#(L!4OVOIR;8yAqY);D;R!EIfU`T(41r0-b|J^!YJmF_yfCtb1wb_djCA)GdIN0TQU@s!E9{`|nds#VZBn}vB)FG=>n)14wwiVPoj7(^0bWaE$_NYdo03yad)nV=BmufPUV!ohk>+wZHf=WPJx0*FEbX;Vx100IQkN_mx1G(`ye@rY%4Yj#Gny||&@0_F@`fY-*zZmUOJrRnA7vMJry{9}=j1Y&_EzIsdIM8NSi4r++!qK3UTP^RF~nwKCr^7HPW1l88ZoPIm8bE`o8}GWYA4<)(w!mH$0)9xMpx$a9c=rGdz3afN0*q98;uf1Dzw=XAd`<5>cHuElJi@uxOVR}xrL2n9bvGY+@H~p2Kq=jdP!uw@VwFfh*?cF;9}-a5`+pKx~<#s1rt>$!s;u)V7uZ@g7>rAXc8yYsS)eww-1F~*{2yj6C8O&1_YEC?U3Br((#J`de0IGL%~dBP)*~+gjku`5KR&*mX!%BT)A=<s;Se80?Se%zVY+u=P!^NoM~x|J*Q`a*Bsk*xFFXtP#)2#ERk13B*c(o^~%T$br(LXNMP9uJgE%Nd2N_gxA9mb@{AMcOp#M$C2VqTHcjCC${O0iC212GH-t#NuOnxo+CQuNaGK}kySqylaXn&3sb9`!UVk%8o(x7icuNErj7OKfRr48^@63*osVvAOpYaB&`2Ts*6F~VVlJDr5m(V#x35Jd}FLwB15x`|c$~d5bhU7CT-f9xSua6Iuu^iuxlq<}GScGE&5U5(*rXP-Gitk{HD{h?nhP=<sA+*JY)j1BVX9=N)R`+AR(vj4(0!^>I5el@DMFPN>F?rH`qigXXFEm+M*C<b+WF~4r3itkw+*y)caw@SjKT~DoNbBHUw_5+gj3Fmkg)0+RoMi&0(?wW4Noo2!m;~Q;t7e{1@x~;G6FW~B&9Vho*l$f;CS}d{#Z=X`eK%xeEr&fgvoQOHY`<s*&8j1@F^(kjy)herM#R*xSAB8NSs^S|i9aDsEZF3DWZ9XwJt`aI1sL4q$WT?YSa^i4(MKmVt#g~Phcl5O^xh_srizV&a8C{pBgJ5st^h<+bQ2kM3B@A79oAt=+jkK+GW7a+pAmDAVx2P^F0hW$2gMc{h7g5<U?YINqyd9EvWf*6bxk7vOBP|9#d?wT=Yjzidely%n^<QaKEhj&{&?n0@Z$wU)ie~vMa^0a@JH}O^;__M6t-qrxQl3!ZSO3X5DUir!xw~-#i~Nf@ftPVwB(pra&s~Kc#C~h{acT?`y@5fB<!-<)ZIs3BeZs5_2b@<;WHF4T^_APpb{;nNOn=uAp?N+!QKN5cqH=*pz!989B)DRIwJRC7&j)S*0=N7PiQQ}e25W_%#EdZzbJ5uLFjaIhExpVm&EVM{=5>EXV*k8Y|nuBy2<-b>y@p{AK~x|=pcJu(AF{ISg?f<GV)J%k)RUJiNET{Q}Avhjwc+^Kvl5!3}q}RriR#&2)Zx=1jdak5U=gp0cbS}v|6-t*r(C6D2At8JB_D0_M!ETG=^v??9hdx0YmRN3krl>AtDVT;{&n9LTwSWGB`U8z2O<V0u{e^BFz6oV~w~3F*U{ou?tI$2UHSI%yh5Rd_E@cac5#qtcx5Lbq%xQVw3mLj>>ivqR;m>t3gc!PM6GaAB8i07f*JeO`=gB1<m3p0upYpS!;&2h7Zwvv7v(o26zJ7EXDA48cW0x#9%_RS6<=Z+VeAjp=KW-S{Xj#BuCtd{!fXT`ie+b!r=;l;k70Wz=zqFBO@si^s@Li??68BLbJgT=HGcG7!y``Cj<h(05S;e<y_^xj}d3{$lmSEvZ95%eXofq%F9^{3zw=7-i0j&$rL$l4sKu4G`+k2WGay6;Sm|-A}^KpA$tm?h)6+}bd^ecDMQpKM6MBW0r1htH}+N{^e@ok^etguP?4_~hLBZw=a`n6%H<UH209q6-wYAhO0gmrcFaM2EgWV#JAd1#P7P|>UZW>bKOUKhHMMeK#e$IzG~N@Dx1F{;Clqy_fX|T;mO~!DY{y>$;X7y2w1h}>J*!D-9vST~G!(#C6UN!?bKlswh1noV>M#!z)L&kRWpbyyDgnSFdf}nzI!$y|rpm{+lX1A0|L>zw_l6v5YUIm{l{5+JFBVZLsk^uy>Q-qS?y7k|lah}Nd)cflZxs;)uxgE(5W-y^`4E^>=a3o>xH>7iOTH3nDV^B3(oG_g^k;#JsnmHS)`gP;=MgE8K7SF|ht&5ZL)C~vpyhL)zj)gyo=DD5Q7y0y-RdK|cnF1uN<>&;su=*IH>c2UQ@?k5yn^7>#mX^m$=kk0g(2;S$a0CuC+t{9O#3zmM5K1#*7;7ZZQ2WCBy2st0@(mfzDavM<?obZ4trz`sN02DjWbYuc-E@``uud)X9^|$Ka-GK!R}d1>Glq-ec&*|n+a|R!@KIAKXz;{@3Z#~t#WERy3Nlg{H)JD|9h_m3hrJ+-UUSfaGHtzz)S8pf?j9}_JBETWEGqU8;oA`hl$hrRKUoti%un6_^(fe=|r{=>BU*T$y>~jBCC;6C_n<r0S_&vt&&lvi{tEdzfCl3^ivQAK2fpBY}8sfjV>mRWrbUy!SQL&rV5d>C?4BqaO*X%?Y?t8MmFc%1WjR9=H>-oK)DMHDQTU%3OWg#&&>0a)ElXR&;EdF9UYX_!$L(dH?2g>Av4-2+#Q4vSGy|d5=F0*g^`~X@$HDCNrb8|1*I4f@T76&d~r4w_B%>RAWAA{T<^s6RPVHz6$&h*5+<^1LE-F-X3;;&W}>k*X%+{7F=I$RxI|r7WI;kAqn>(FLMKlVaWy6%{fZ+jlAk^~v0}BTTQq&gL!TV_%LB7hynRDciZlfc#*uh>(OH~20vz^_P>tRNWL6Fz<*rp(b=WlWSP`}WI9c&~<vA>-tMlk^<2p^NRim12g%Ps))qOCgd1rmt(?IGPte6<uDX7kG*gKrr+4ZBS*9Wrx?3on~()>OqS+Ic!Ocd|O_#IL~&84ae(H*tMN8#DFzeBth&v6Q^MPkVzItQVsuF2g?+3fdG!s<$bfIAg=c9+ZZ(|ZlJasC}rJG1wRB!DFI=YVn;$7iHUqF-N6k$k364OS%b?4fl4x&q*X6D~Qjhj}a%@BrGOu&ko&15`D!;c?+Br_4kVn&emSd*ZW_8xk|=i%0_rz#_>{%Ue{oZra?1%9D4pkc~ZE$T{XT3Oao#>4HVXPM!DV?|q6rXRqwl?@xGrIcs>*;*JN|+@seRU2ml><LpV(%E`S{CETDI3C?KKvZF_;(ZS!rp<W~uT*O<1U(|~V^`wpDEAWu4S+T_`zbH(j5Li#*;agJ7ZyLumMe{%$CQH<K+^6`ZE4jGPlACoVI$uQkEOrAAb(&rxRoCbYsCsrdc?3O_pN+zgyjR(d8amK#<6pn?)OjlnGIZ|hk{}#;d@+=AyeVm;m_^}eB=$*Y@Kk|vM&X>)<$do~d$2cg6@LZ=nn)|smV*!A=nl4peH@Gf$6;)yO;(jj)lK{+Pg&NDnN0G2?5jkdVfGACO`g*`|0W|v=adY!vh^GLV|d1pUciqC&xz_`uS%~`Eu$I`+7(nZ&=RYcRR=Epji;_%0dK%8EM%0*-w9v{QYt|B$hgCSG({u6a{?5L`>0_|l7BDh#QnSC;r+OvnWx3b+dk)`<n@^j;JksFh$;@~XdStHe<Pi}DKANO##I7QKjDT4GQ7^pXUU!FWHY-RAq9exxNkRV>wrT{nse0d!6ZWaC17ESm$c^bk>_|tJP0rPIATUn2K~Q`FQ=eDRg%4hjskunLtmgGQAhCANm1BUM<9GD$gpV`P1dV4RGiGr#FGei;ANV@i5p0Ix6=$fQDf$c-)@|`7`^S65XwbQ&t!FA7cPn1cDdq-XQ;S|0H5rCSL&r_T#|zVE6g+mQ*QBXxUQFd5K*PEr_N(VH*%1>LJNM1JK1qmi5l7`Njf=d?n72(hXMtamBT)=`X9bH`LEtdM-GTScdUJSK8c^gA=ytl_|!lSrBHp4wX=~JBhY{ns!}T-HM*Y5`&4jX_Ot<MA5F#`8-3cj_rH;9g7&(nZ(faRyILZ`bU=T-A+x%89g~I^RoXsdv`0O$4%s@(K69Zb-j@@>vSDEKxVw(MdaHp@KnL5RabX-$a3-NVsfam9rd|CUIbEyY2)i*VuU${y&+?f;U&XoomFMZ%3fI>sHMK(3z&~IeZu4eWJcE?&CWqUxepj|`&Adgbp#}(_b-&yg9LgQ-Dg~8QO@F#me{htoQtHvoBA04TJCVX0e61A^mbjL_kY<r{#FbPQ?5@KWsID$o^NTVg2JxmPN*3M&KN68FMy~2a2efX9NrwA$b8svvd-HeLo+?-~lqZ4wTXasPVjrZS7VG6Z1La$qMR>o6@~R*9M(W>cT)vC5`kv|fd0W500Z?iWQucO26xsP@hf@Na0%Q&ykLMrt&u<*qiMkj%uxFXyad&w+-N!Qn6%r4Bsp_2a7Ik58|8WXl;OueuXMl&n^(VClQz0XHJBeY!@I?)3fEqz{hSf#VX2TnNsNlDbKF5)1oSld@e~>MGJ{7<}#JEfc+Q*IVh(R$iXgeR`t`H$rMU$xcwjzJ0)9b}~20!ozu!Kt&c33J~M!*UXTv={=iMzMBH=|JZY?03ZZwH4BVpIR?Lg+Sfvi4pP<s647Vg<DcayVG~N}6EJ{35Z|L{*|^Pu}tr`*~&-Vj~_CARZ0O+x<E)v72DYmSCT!?^!obfov=so2RmMcEa1RS1?gMM_~cfoF&o*H)ww_tKVbKDQv?fCc;Q(NKEZ9NMH-%MM)&lD|_~rlfmN7SL)M*l@{^Vk2R|3Uir)`>XlU>cQ&pqreZo+K_G%arc^x092Ui!(R)Zbi~5)ddq>hB9?%p6U!G0l=c$J;TGCf$6lswyjt(k~$$PLhZJYM~<pY#^Pq*Y}a?d;eW|0oNs`ddk;^%dT7mn^sy@JeOADxpG;V+``3z(<m2e@0T=$QMlXSHB7nG=f+x@N$6C#5M28i(uJ&3-<CP?I+k<)li&9sB&d>`gZq3r{21v)D`8ciaVlOth#i2P0G&EY(Z&*~*hR6<2b|5)*4rOxk!(h`eM0Ad_pGCi^4#bc0zFLcMV?o4bP;1+|x%8ErPzZL>3y^E*!~FXU$({xW@LQK|N=*_aQ7<}tdxH!nJ%Kk4I*s`auci-?P^B5cRM4DU6MA@8)ICpW`vXw#K8!Sp8f_0puBM(0@o5CQaTBs(61*R^~OGbhIC&Nq$^8;L9$|4L#8xadiU<}8eF+UJ*JCJg?}Log-Gq}>1#<Op>0Q#<zxnDC&h@?nd4^vP6Y(HPaskGWNdCPxV_0T=9{-NHZ0u??4ZP(N9}XG8cZDScQwu=t*KubDM_=*)W-fpQX${cq~E>PrK{TM;7_I_=gLsMYhthHwZ0^EJdc1Rr7xElZoX(#j~YSU&^18uN;AYt)_$Tw%Qt>9gNgq}4P%B=Ma+e<p}DTgAwf6bSq9w8F?wg_4rL$!gIO=|||eFpDtk&@<#t5^@T^INpygjW_=B*-l8wYRZtwPY_sjM_CYI@ju7|hg}GP0LUnkh(~0C&4ZlTy%sN-6MF5i6Y0(ZUcPXM5pHwo!^FQZ&6zP!hz@^4B{#{{yO6|slj<QC$wYXY-WYpP*N;KXE4Lt$TbB8HfEVr=T>`u#)AMMMVlg2#`^X7caO^7#H(OSSJ>*1nSyFh8f**sLaGyX`q2rX^;tmh$g*Mi+nh|+4NsYig7iCuA4U58*20e#ibspfE1WhX$Thz|xsJ{ukw=mR+j2U3}(K00cOR%=qjstlK^I=#L*(CzcihX2Y_#w^(Xpe2v)QQu3r{d`SWABO@_EljvWAtpUGf-7(6oVEKeqmn@HSA>O<Fgv~&`Xg6pI8FH@8CX7h{@Pbj^U|HWPg7}1sq2?^_sAy`6NjL#mDG(+j}tCD~B*-rx`3c8l}=KZlH8$q9qq$d9Y`ThK3V4e-^?NIRUCbmr-<PoNl@!%+R|W>X-NKjY^SIC^q-SR-&O7RS7izJb94vQt@s_(p6%n8o%Q%Josnqfj6Bs+E=X>{5u*tU$mA?+@x=Hl^!}f<ydH9^UT%<*K2!bv3H-bO`^VeX%t=O$YA2pK}32({i4qU5<cDC3^D~1+)ePP>?omihOrrDo-W>pj21h>t}CIhf6@OY-8h(_IPse3TC_O#XdeXd@w8*B5rieLs&kfS4~}OIy1NnDcq1GjQ7@g7x_f(9zLhLk?+ob390wpa3g$3?@}G7df}|OF#NB67>}EdSWD<yU+Qjk({!)=D*mjZWgv^&B<v;V{fE-k8-d*Tcvw%`;(9Or>OKCdI`GSgTrx81==2Ws(CTLbeiK;_Ej8qaiw#vg!uL(Dup-MI0^B%RhdKhUoCQj<CDczi`Y&QY44{IN-k92W*`@y?C)jh^}*64w{VhI|bsttdIonrh*@tMT^{1ll9x#BsIM3O9jupuXc138=uN)a_qYCiQ!dB4DdmgN=ovx2kAC7hXuuHo>eV%f(AXH7ccpBK@M{Drf9NN7KiVI%g92H>pFD6@UQ8BUG~+7SW~#I=g-2kE}Oy1at_9+`{>`@v6$4MlbHYB*qYCaYqF`E0Wf6Ke>2VL^$XHNfivv5BX<t0!VGQoX)Bn#TUYbQB5bNp#))PY>~NykzAM76J{?O9!qshT5DPU0$}mx=pcxVKe~;MTDjx-)^LVCf67oyNQfms9VaQh_Y!T2>=jhK#q@&)P<?Wye6OQgz+dE20Cj9D^k~?&o51>1~OyhiDr`O-bHbWA(2h`Z`<T64}03jhuM1kvVG(nF}CDAgU3xzj+Vd>)r#Ytt8I5<gz(m|uEY7^o&St}i5&-uthA73qOl=-+J}YtpfIgF-9dO~q=hgqipZUE;vRE~n5}zYOF33g=8lsLFgbANE2;T>nFAVT%pc*WeOSUk(~7Cw!|{ot=8?)kLrm&@CP4%RyL#c&>B_DqwpW94MdO<ZVTIL6N#=|6$DHC?W8C;(&jJY0CH%Iikm!_JJz_np<+K+H1Dr$mB>Gb(29U)2jWieB#)n3o!GF8$a|+Ll9-f@M3fZVv2s2Lv$7X#Lo}g5q32K_1R`i7B;qEg!g=TOzA~ryDt=tZI8UVvWAIA-yK_Eo<r_-+fEcW~39Nr)-D~MHN11hYMIns=JFO2f9osgy7JCM9IZlV)<kRk=CYxE-n_|~&8D01p-n1w_~X9ePvz4SM*DVO<>W@mj?M;pe?J=X{Mqv5B6?jC^Jo<k~u#dy7dzIwmy>rvFfSt9_z;8H9A7+kpH%^S(|l_D)jPZ2v&_ZR77!41uCF@ipyiiC$n07v)~$3Gg%JTUY72DF(xN<`_gUY)uwxi#R$Gv%3L&ZG|fp!`+Vn1_zD;yRn&Ht0Y9>tQe^CP7Gq-MHeh0Is;Uk(seH><AB**ShfKCCw_}p=*a{qw`rnfCiq|!&xJSECfP|2D>(~pOh$Ql9#4FkO1N;9^%!93Pd-h$x-||+Z5^w*q&3Gccw=6e2&cDCpGY?$MrOe#kP3#(rq<~!qI(ABcw^}v(DWh$hFV3alf-<k~w%VGW#U6Md2PHR<OEg=F*U+PFR@lKpX&WDDn)aA8<5=#6fqOAPHt=slX>cWD_{*BTCZiCe!215MC-nUW5D3#%7x2+-LPPPZ!<mbrudpo-HRid%025M}d=K^C(!(&n%SmY}aoY$%AdIk#kLYbm#(>5JwLA?6crPOT<*DmTgZ28eNDyBi%<IckutpIqDh+!P#pwS(iw@1l1)4V=g21r^(-h2=gx$_0a54Zs_v8ubziDahP`To`9VLgEgVxoA+;%ZU{q{`7}`^(d#S-EMsgi*Tm4Z(Mj7;*Nk#$GC4}%PQWUo*_VVcEx#g`=U_b)yy(@7JnP}yl%Q982^B?(X5~qPd~Y^)5~$0ARI*cQ7Og#i+TbW5>}>Bu?Q@&Q?DJF;j3s?I_!z{D-`hoP#^a_|AlexXAoFRuqKUydD7u;OQs=B3=gz6Mv#89=3pyED^C3yX-Ym~aPgJPauy>C&qOj!~SO}o^sJUorc4Md`G?9J*Lx`LyzDTK5`HvhA@~5mM&B$bvAX|a5_Kmv)czffs<TxlRJCcXAC)GY_t`{Som;D!xUU&j7L2LIbiin#ewAAlUR_ko>f6v6%Ep(s?asZXAYQbH&1+W1`pZWFPX;st_le~en1WQ(7hwGvO+)cTuS)?=U$Yc)C91!g(;;47*Js$S@_MHI?E-C}0u|Q03z>O#{7}?Zy4~h^@8F!zv|9&?{kN=8KpOTqF3)CLWybCICvc_N{4+D_>gh(QS`5hK{p`#}b;20>5Am1YAMKUMN!DSfmqwXus;sDty)1uIvOH1;<YVXPdnnajgHm(5axrl312?NT|Ygbzz5;)<Y0Mt_435_6IUYlgESGNxuX_dlXYk*{#7lM3qIwG%of{UC_z~QGI8%9<#QmsL03rtU!n|$B=aZZV$6^lw<DDC8IcAk_#e&FrS=MEAF>BO{8ZhWWDM`lCZX{9LUT1Q??#E^YN$vrdCjRNS#WNmF8M^dE$16E-Zy0z`2=sMWB2FMo#Kwoi(?>wk;lu*`D<Ch{GYS+mNMSPuolpgY4j^eH~)&hef&MH(s*htCB_blFM=P<J8xUd2eVJ`Z-EMzPicSa0mKIZT4`06<}O@0^Y#BXc2F8Pr(edzC~RnP0pK7a7S(gr=cD~a(nz`hd7?3K_`XAXq-@-JZ}Uo?SAFYo4~VAEe=KN7Q8Ss)x@LsIZbon}5*#Me8NXmxbY-|F%wxU6ktae=6%-V2brUBdUq&S%8QUT~z;OISMIIwss7`wXvV<xJ^t&wppKfw~@_ry-sWuLtrIsZX-ng4b+~Z2sW*zN;n(j+~*6Sx+C%?_(_~$td}hyav5q<=si~75H~T88C@AIeEr&XG0kY{b9{h91ogCL#hWhCo}6bUIpCX>+Z>?lIumC%5O86ZBQP#C2vj1%&e=C7rRY*26zpa!d;2AMcvV~|J8$+zM~vR9Io(UoG1>h;;e@_C=Y-bG%Qy*MQ^fZ$%ch57RqQ0ce2@er}BzmS;9w-L1HvI3_S_~GGLL2(V4qVAn~-%NU@{cX?{cH>e_;yaOH%>o|C*rZSEHsDQW}K9ZanDv|gdlyEcNxA%H-<*j@mtdJT9CszRN)6tHtt*$)9fXo-mtu3#mc=seOe36aM|t0ZkIQkQoaUOp4Dpdtq(S(=I2dFSf9B2x>`;GGCGtsUOiUQymE(*5pp%fH%@Dk1D_R?fnSRm8&%8Kvh6J!XruVRLpYh0?a~!|^);S0tbPH$~}$jk>)@Ymd1!<DOSb`|LcB6ukMm5>ypX${TU_i}273=F|iII<i{8A~F+znv{t!(cA_4n-gi=HIJASAO3jET&p$#@vgi-swLTPh4jtZNio95e7!Vb;ty|`-ukowRt80c3>o)_io#ZUAmI{bf+qxtNOONaFx?HqC>$S85|=CcGC|c(8Z}}olG>;yqMA;7*cn~8IDL{cxGwptrFiB4hOl=IfWE(ynGngBQ}W{BZ^FFL1EYyt#5wL>@Y3)8!zF5t!DI(c&DCO&sz}2*44P3xZX?9(-y;woYz0~s<&Ywj@Ht=)LUtlnwzIbz4~4^IU{j+S0$AnsdLQcNHA3W<w@f&@5$A=Id}*Hy2$46Z=i9FUM{;G6ER34eBwV~W{y<oEV<Cs#NL=cgbtrxQBy)^Lt6oE`9VEwr*gbVB*6QxKt`A6xbJA4SNl7n~(a_PE$yVHG9{|f-mGNi%DXh(9C48WEat5%gl0XT|Pm<}VKVso6dTr4ECeIV^6n#W;m)Ph3vUGW4;(Y!15Rys67JXP0%V>CZO?nNCl0n&j*(usp!C|vyR9T!QiJ8wv9_@=z0Tp}m6mqA9wS}u@yVj%EjbLU}OIS6JN)%H<l_bq`)OK<X-H<a|BZzjunQeubtyHDJYc+p$ikuxr*5AdcQaON{cPUO7)dMv??=%RxzbcozvdrF?_WIuW&MY8&Ia^9FZ1o>flhzHV)U_DYdFsV1WI<6@qedM?u!In}2386N_=Gu$=$PSbKKVMGMB2eh(@rvxNdZ5LG=k4qZG)|vN)D@IZs8Kk-!a)wV$odH&vHRFwGsjvTIV*Y<!$<~X`6hlsr@EKl7`h|e_BX@dOA>xRA3qQL4@@jH5K&Dv->BI5DFHhVhw(!5~HMgD^R@;iI}te4iw4ToZB6{TTP%<^)^tm%d2WgXKxxT*UpK$9S(*d#Jus#sz^=*1e2V708+B^sjx9|pBmZ+2Z1ss2Ibv(pNDCRP4O#;T3R|Se0q{bjLmoWIDHCcD+yFU&_#Lh&hAHy8lzf~3}fBN-=X!$P=(|2AhuAu!c|{Qb9Kt=!Yg_11TJhj1TSvsEQ{cq5wlxq@3GJNNt(maU&HXs^G>}60tQC6ZTO9CQiGIjlt`j@l3-bK&mJ9cGd8fCqU9}q)8R0!VCDyju7?g2VMIjT+=U+kYQa9?XM=+7IpGlLHo$x9K5_GYG@|#^f2q8KNJpvSN7*9AMq>lGVD<_zAwNllClkudxP!(!v77}>hgtxLc|akALFRY1YhWvWVHp^C!D-XbCxilASPmCxIa_;Sx(nkTMj?I}RNklXVal6ai?mCp6~$1Xi0WadheaOl3=M&Sb%$TL>U{WRNAZ{4*RRd~Lq;u%pzee+Z~aUx#@k2znmArCPRx^E;S(ZhUz4<(bMH4ypa3`>*Xy;6H3C$15J7^lz~>K&w)?=FdDn!ds7?=D97hnQ?%s2f@fiNHi~My@N#_;BbTsaRxiqD%aXogH`-=1~p~cQ@Tw_Ap7v_t&xQ-q&;b4%UFMl(9JQWO_<;}o${}yMVc|%Nm&K!%1lH@PM25<)2&N1dh*4K-|XjEHhxbe_!*d?j{Fs84s)Ve4l{!u&93m_{d0ZyQ6Q^MfGl<|XzMooyMd%U=wTLe<tf!jpU;^B$hN)I7^>|$N#0CA6AoQiS&egXhy&}{X(PdwN(AtIBrA~Kb5-uI9@q-0u-!ZFESPwb2Ovs;TtRDP#gohDb8g~s0DRkM!1DIT_n!-%8e--NGDsab>s(c>&0LrTIX<_IF;kPd7aO7JLWAI`As%<!VY8uu0)bvQ5xx>3dyYxcA*!dO!QbQ-m`k-Iu^x#*-`82||9MFWdq820dvzGu`+HzyDuopuCw&gw><JPKf>MMFO^RvzhFj-DoJeRvA!#Vj`1Ay*=LF|~?g=jbZ{<^OM%8#6j5$6&!u{SOYyd2jv)iS<oX`hh_5m6Xb>cSI3K5dOgN5}*~jx2EwYPJN)shl|b1bh!BpgK}+jTehoUThLHfWISgde7ZQF8NqxH>Tk_A8|9cHmH+yD=h;^=`w$BNsp|*yt4HGN#8H)rDxuYKd*Jkdv!L1X^x?lb)M{HV9y~{NU?!pm=pM)5v)WM(wJV*z?fF3|0(N2btT!<lt8{H~sIge=A%n(<CAp1C&$3JqMd7ueZ8C8P6+7hez|x965c~R_WsF1;J`(Xwc52y027bVZ1-RU(mSGJBh#38_U$!qloP&iFg5DVZ5?Ag{a3o%g1X;Z}oP-E=et4g<ocnKg`?mLpVWY`oEs_tSEN4-lk%ey#-n613nEW6dtgy3_snrYa!ik=&Y7&yRl8wGc3|}M>R2<u02_{Tk_^iXaa28DNR3%_{TCoCPWJU`n>)1TWC(>Z-)Y1I$_R_Mt&d%~EHr6|vlo&&f>;-RCm2A91saeso@|BR*W{4LK5~J(-P_W#45<PUJR&v-qxMD1j<25VwJXB1}qJPqJ#jQYIVINs4^efcjg6(WPfVyxHA`a|;Ujo%W5wA&D#f1vLLCo<_NW^g=$X)Spf@|`ziZ6nVf{MXOPm~;w*E8@_cjgYEWU_*(f#!ka1djSj?hZR-9>7xoIm)j#mlA@5d3hj{&w$@g`~2W*QYLTq>|rTSO3jF^&%JcY2aZQs7PnDKz#%&=>M}cusfkypR`vs^_l%PO0bQQ5rq7^@ch<ltt{bD1Vr0|C%Dar56aZz&gj^rgZVkW-Tp4yuIqcC?1B!VGzPN1-J9HNS?D0{3+DFD_Pt6k#G_Qi@CSh2h6(2lc(rYNvzT}wNt$%3mXaSlOSD_7<xr~8bKd{DdccZh!(AzlFqNqY6O@%_wsVB1cPCYX~Xn~VYFjbwX%Y#_m)lWHuy@k!)mDA`fsP1<7$f&&;4>7|tIjWNhnu@_1qiB*fF0is>jY3KErKSfEcIyOhoWxlXG=Z@;!0BH#|EVG$+-)!E*zY?|vx8ZSg0e#65}`MTzh;M+M~n$zSJ(vuB9Ru3?f(o#6_LM!ZdA=C60Sq-;O$=az&R#y)l2>BpU|R>^&T&n5wOBFI^H`HS76v=8}^Ka8oDbne`!V;tAdCK(?^jfP`w~OV?ON~yel5vG{g|~EJh;YN<PWK9hVyE5<0LWQ;R3~80W=(_?~k@an|ft=U3d5TmPnq$Uo?9KN<<rp@)Z?JbO7qRbHeJF-9R?KiiDD<*#=TST8%#;SJoq9W7=Ds(&HRTaHPIYPgUm$wb3_`^&F569`rJw<m5rE6L=pU}EkC?jue{pZ@kGv?29QhM8qeUgXD$i~4W=lI*1&(4x#QN$Q+E30KiPBMx=MrzmiocODhb<!d=6)oxG8MV|M-L9yP<CC6E#ieM+PesDoYr~C;I*y-Syx<GR7Q4J!knrAtBH}0_r=+LEWS(vs%^62(vx2t@7y^!4soa94S^)4`+9i+)q{Qq>bjZEQ$muQ@+NniQF(#7LT!V<mEq|A}3O)y3E6dW*vL>#MmY4ZAfBR1L>#Fda8keV%G!&M&Uwc}6Ah0dEgBS*QxowsUN-%>bLG&ya8W>5-OkJ_U;<X{5Cj0mQHz3H|I>)mq@$+Mr8Tm>dm<lTNWQXLqY9l6+f?`0+%Pvw-4Xo&!h>4Yy1`z~@bh5Ozf&kV%kojXwJqKqeoS)HcUmusYlpXE#gZulH22$klXE9ehyqoci@lC&N?2g%)8{tCD@MsZmay_mxs9|twY*@sj=khb-uCfMx!Caek@Y70ycK9KgGLkwOdsy2_4-G0!08h=KPu(%(Vs5Iauprxy&^;Fslvwk#H=1izm?*yV$P3#Y2CecSmdFR=kK+EqlVZsmyb>>8_4JWH@S)pY&n7WGKXu*ip4*Tl#fov!uKPRmB+JcG?3J>V84?lxFjN)?pL-oX#255#YuX0k8xOX(PY4y!sTXnh|k=HLWFo4Gn4P_Xv5yf=F3}TU2psYZI1xtM#Lf~AcOJMgezh@$gJeqyRXO7$oG}J@3_TknfCJZ08`)tm1cky{%91_M#6-Finn3R*4HTNdlMKe(LXc&{|IWJ&EQ#hF+hu9=9tN>P&R4}IY?(D|sZjK6cIHwT6_ase?OJT^3n6n#=xNA74wBheg@Rmh-fLl|qcw{?l^QFk#Nt=7;IdY2U-H6go&h7%7ILS!kaFXW35)(P^y&$IN#rI1QghNb<IiA)9#A8JVtAwX&VW`+ARhYjtdB^@0^{I-4Q<!+H04pnM1_%f{g`VC))dN7-8ajhc6Wn)PU(Q!pyr4it6OKveOf=)pO?2|sMY_NbpH|S_vCzn`4&np?`7tm8C$x9|f^xYjuQA7I(j3@H9y{8<PV52W4b4oMP3#I?Rjl-P6nWSwu`9yJCN)8(|I^i(CMJ$-OL!~2ghqf}cR2zC5}L3EY_a;6@x@78{r=S80g#k=@(eLF7MZ1|s&gsK);82tW4uWdlVTQ~6k`c<YOXpCb4bly1V+<YV|x)Eq7Gqb5kjz5w^Y#sb0KqUUXnb0)E2F~fa~cQ64Vt0WfIr>I-6MHPVi#hTH|49U5PTLuImM2{5nin(BWx!3H;m@^QF9Hgn6!F=Nwp+hjA5VZ`M-#!y$BGt+p%~DR5JJF%p6d(%3I3{V#MF$l7tD_{0@@p@q2jNvU#oCQ<$5#z6rIAIwyjDEUwYUuy;L9%cW~`hL_Xj|^N*4O@ND;CHng4hs0-8+TJL+KQsjEZ0?xSp|#Q&FK!S^nh!W-hG#1(MfkH1;Us9ro%7;pDxYxJ-~rUL4Im(I_O33f1&1?7POFiHOU>jh`Worpo`SGfrhP&P~ij?nndtCmp!3Rzj%WyD9C{${k#6>e=E-;C9i)JS`QPYt(qIl7)a5G78m#3a2iDmecwA=C{u5y%7bl-hL=nOQH*cKU=u_{Kyr4%$gBSQiULeh(l<UTPLxZwX1RGLhJr5G*Olpj3j12s<?5&%_!v?A;kE;i@qAN<)>ft!A>WIyDQ~&1F?PzCL~AyD8@ALRjUAHHYj@sn`pPP4N@*8rz|+OvJMgRzL-P$u`5OU-YZ=-M(rv#sUqr$3>z|J=CDC7RXOTM0Pvj}mdPg2=FdAQ4J15}=*p}%5o$?`$*w#$LVnr7Chh_09VFz6K0KKRGyXU%9?J8Y~@AA$7(Jn6DKB8C_DVs_E+x?8xx|#s*wo;DeQVVEl(a&Z`D(?xgVc?g!1P*1vcflIDxMk=x$P=FCb-`eM_mX~n<0L|&j~Br;{vAq{H+Ay{W18!sdw2@{znhbeN9FLj|4|bOWf`|HLi8<;xBb?+y#%v8o4us_xWxoWgzAGEZ*cTrwLaZ)qP^@X<;A1(gRQmXDW!t_Vh62*$nD|!Aj&;;fCceNPdV32nnS>!ph$RXn<jj28f1SfET^=Ixuh!s6LXlDHE4`td!M#k3|>7kCsj!)1lk7|vy?yA?3JlcejGysx;d|I4~j|Pxw_2~3aE9A>;*co*vCP>YlpC2a3j&mIxa-l5X^ax`qMG34|dJqtl9v}-bzwo6<5UQaB+ahGVlHh!U(Zrvvqt8lrii<dnL`|O0zEfAX?Ok#i{DR+i{fD*@riM6thl?zC<*2Uu9o0RemBte8DFQpzFF+gFZCk*9uwh7OI*~n_#8iPD5DmO>Ee^W%JanSi8X3GbuJWrShIb=$N^+y2vBR@*ajj8&Ji@I&<jzU9}2WT*`wU$|AoUQ~z^|(k`5vzAi%~;%w1f&3;~)v&G){&x+89TdCKUWwAdT-WoC_%kAB91q`Gih%L!o)zK#<^WmX-kn{ltOOw0}?mo)qLV4G5J4(wDk>>PSZ7~#ix|C%ZS?<&S_?P}a9sOo_qd8WVeY(ki!evSo{fC{(5N#?$F(6#v?qoRnh$utZTJs~y^iPjDKepgAS^q~#w8{oFf&P>+pvs)5*}Ny0^k((zVo)|#kdAp~Sw+_^U;WK3RxP-60NCF?>+Es*VR`al?E>4wv;i`|TJN+LLhlKRA#I)u-Ey$Ir4&bwNO#;voI2I|`sQdNklK<q1QM@NC*q$WJt(De!u9@ez=@R+!rFqYoT83aK)kYYfkqh~*!$Ab$y80+hK|n$vuA9Wfm`^&V-Zt_^vt9N<ZXRNZ)qi}TebZsfa?4A_024j#DKmu87ZWHu8N)^jv-dDdj8Tm5Gm`D5<Xe|^e3syn2IhClgRkUAY;s+GX9f&TYWQws!4`Yg4uqX@0<2vJ-%>|zE$edSEW@VdZt*^ed(QWi}&m4?uaVB=?9BO?hN~OJ$);uOrN3$U9UbAI$ove+Jz=ip>W?b8T)2}GM(!&Y?>v%wP&CRV`)F$XND*XI;D!LX|Xhqw}XvBeD<!95(!zbo*sjQOWAoC*vXiYt`^Vp?!J_s@7>=+aL%cm#u_Heloq1%ERQvt4lm4&(Av9YsV2LfE#@7Vtw(~A6&jVN70nq2ZxxeptDl`m>3E(?)8_@)LY4h&I~-Ut3nH?gqcfC4%=*q&`HOHD`WOOF+rONiYXGPFGCX!S)0rKxo@FrhXs<7C(frH@RL^b8)IfAa6(S`JRp+kc5HIL$HJ<5yT;UlXFyodeH}!`9r^NIDxr_T3cX0~k6`_$+jr%eb9`J;t^{xDG-qlyRgm-sJMC*^zJ*CO;+LQgBQubL|W)8Wizbb$2;wg7v7pKFP+bF>#(DLtiu{wSR4%G^$1K97gdRuYY+Nq1IB5O`8R<|mCY<3V7a;xmWpZ3cJ54t&n^bYjM@hyI(t*!cOJlE@nSViGTfbGE$oPue{5WVmjNAgsP0S_G#L#@}t_hb{5@8cx@gVHK-OFZ$AyN7B(mltpWkiLtRm(TEn>QMF!REvy#tYb<K|432BJj*_jP}h#E_4!TrxX9SkPS~Xd1V8SYa_LA>?yVE!6O4r+%SMc9d0kMe5dhp<dT7xs80IifIGUb*tU@O<Hlao&W*7v0p^({2iWHUAu6(7|j~YVF2b{?3%@lJVanAZ@sZ{KpidTO*d*`+o7s5r*yKdfyqt7ZsA&%n<H|IHYx8i2eH>0DEyA)RRI`TfCy3?f0#ZAW|v~;FE(TMJKw8Y&Gr$&0wh63qhf}1XK^T7F91|M@0>}{a`30EK*OQd%0KUkXi4N9V?YP?G^KI!tLT`c9WbTjYXa9v2v`m%~S+O8?ickY(R@kB@gq0#JS2>QDE-J|mBhzGz<Ef(ZNNq>2D-#lI9(ZkF_NpnbmO=mZ@<uG4%Kyruhl`~7MLdwW&GN_s@Q}Ih<-A#D}r>tdY*FlaiuhKAs-Mu`m9h%a`*uO9d=?R58&SVqP;HxY8uxtzlD}t>qrq@n#9_je*+k3rU@6YL4%ZH+;NM&*`(6%+BL@#uzW}`#*E2tfJpgS{haht+_@<=;t$~>B?dn=RkI&TS=P)P5vXr=Qij~&BAmG3B`Pq2oRi`~(LTTi26@S$7zYpGXz)xiZwOIHYz!?!v(DNPfHYca7P6HoVW1F(VEr<<qV(ottW9%r6=hFFw((GN9Dfhz-8Hgj6<^%_H^_{safbl;2NvO1Btq1Bc4PK`}!zSCN{SGRfq;*2MKwHU8<(*qO)iVRm9bsD}_9Z8K(gwCW56Z?)9!)#`=wo@XvG%kvd;HkQp+4->?UhaRq*r~OTU^ItjR~f@#qDp}Tr^0m+H%<xhftkZ<2-SrNE<HhkWL6*+>FYne8rv=@!jHG|e?fftz@w;EbJ5oBcv3t?^IWR8A*6W-@wI7vg&~Lk`GeQPCf<iW<z6BvyRY%2uEs9a>{a!Hk<G2y)<J1S)9aX7QcBrB)2-Mri(U}};quO^W~)<L2IlnE<w;pLLNHVrRlkOMI+6italCK?PCs>BwV?`nkKfu6Mf!rEV7rwqhGKRYf80psP=+h4hOW<6E@ksAJ-?#08jC<DGPr0>#%x1sqzOB$!7`b#B8Fg69Uz0HAUUZZXCfE6xXPqRR2@sG^4w8$D~Y7O24+0`C5vWZ!Ok8<`#wdCz8C1gLX1K+re8$Y$v(m!S#<6Ofqb~BKVVZ~dLWzE_+pbe+;&&@2o`nawL1$W*rXIeuQt{H=Iy6=wzl7htPsD4)-?ZO%<aS7t0Fs;t_*RZ5E|-VsmCDDjxbuvL->23jQ4^$sWtN`!_e&V&O2LZB<aqpJ9=5WX0-87l{J-34wLM&CN>I`MQ2-jGnO}ZJ@<`ofE8uf1?lS7yY`(0*c7$T=c=?MwDJY4B$x83U)^2GCflM;Ci8}~7Oq;=+gtmSC)#8?ZL(oonoZe%r@8SKp1>jgTaTWV2CqOmAq^0Qh}7`ka5yo?Yo05yaJkUcYIB>vw!4xGdGx{!P>q2|`YJ{j=obK)->Yc$&-57X*0Qiviv6stOBYXf?Vv0$qhulNh!&N!J}}PI>d*`(C6Sdqx-9A_9-`VWHhtg8T0oY~Ivv9kuEn6y_xT&K7>=V&<4y(#`zyF!JPS0zT6=_Vhp;h~w9+$MXcpqpk*jW~vFs}j7nfn@TFl4NB^+z+Fy1I$&NZ+GBP&(IKpu8xXsSJ2-KPAN?s+1QP~3<fgh}ZNtkxO!2};O9V(`%*JZn}Lu#u-_IrrauZicMRO5SeewvdK1Q7JZ#G#LG9(wom=UJ2WH9aPkiVqDe1Mc(~_DZ27QvhsA;w))O-88<%|1dYTdmIu3sLv@K0R|);iUUa}M4b;~8vc(rMprMa4+Rr3?R>exyosV&{{nw51prgC$&%h@w9x0HsW)C4))~bhFNM%aOfWzQ4SND;|9Yzo}v%s`jd%;5Rim9Rfsy-~Rjo=lpBSIxV`cx;sON5wxyleVgkCA_f$BqoZ`?IJ&c?Gkv>aQ79W1YXqY-l`a^+vBB3q-0P@D4SMNvq&y@0GjZk(q9F3QwQ<=Ps>Z@2!H~evQ9Xdc->MpzH3)GmfF4!aMK5?Y^V`k?0ROalpwcHY-!VK-<lEi5iX{;3wMF!<+s?X+6RkAC@vif15D3lJr1r%iA038g)3tLrR>3i0A>7g@e10^w2h!+h@v}1VrOhrVq2ZE1B-o*_Ou0hNo<yr&XKw?o>{_vmHe<;c4`#e@*E8sPX2*3$vxh175f%pbfqEP3SN;!_1`*Wt4rq*B<j_X&T%?J=;N=oB3TL7Pk|SeadD|&&H`t`Y;&S>M&~D!nFxlI=5$cPU3_}ajxO*LU7c=fD&NZ6O%ftyzS%1HvNCMo|F~*u<k`!OWSNJv74M(`0DhejkeDXWu)8HZIrb_OwdEfcu#MCwK9rJu@ZG0j2p`swu9k0lTYJBtl7b_H^Io$W`yrjg1}`<P|BTw=F+GNNOxGinLv_Xnh`3KQA6UN-H(>pZp#M&2LLc^o3!2#2hsym;LyJWQ~&o-diE#|VOroQ2^VLhcCUcaqm;RLl9#s18SbjU#x%~|n<Gxz%{A?y9<$EE>Z!UxHg6fCW`1TnFcXEFFoY7^yFa0w6l{UxmL-w)BAKOon|6=LUBYL5FZIm7q_)QdG=FO!Li#ln5EyyLxTbwKMQfjD(MbR5(6)lFjdN(eam1Q2rXuWuDZy+pPBEWc?iM2-P;QH;Dn5)c3TkB9h71y9v`NG1oPx<+X!G>&DaYFCS?bg4fOt~|Y4J9(rfwiC7^lq^C#ac|*hu`6t%9{a)>fb)nFYZKMpq;)y0gmvi%Db9o*M3nh+aBg^x*5(MjfE5OJ_0jhEe*c5$&XS{Uc&xpEXM+O?kN_wT+~~BMFOF<4*2|?jIV8tpjw_&|L}BZAL;N+fZ4HVSei@8?hLapC;rO-GemxNzZFCvw3RHp@JF$-RL`>-%iYMr$BFw?iY1ohdG3Z(i*~0J>&smj}8eBrOKegX6b>VTA1u=?aK#UI+fZ{lGVTz;7;zqqG!pdX?8=U`{tor6$A)Kz#7pGBl$sBIc6YQ@-Xe2Bz(06NL80tfBLQLDVz7VtDKM<bl_^h57CgKpm?~Rybn>&9E~W|I6Gwei>Y!aG~F*D9n4E|li2iolSdnk)dgsIlpaCETWBEgEDcRmO0LxCa7)SNr;~LAyhH22h1K%wM#fM&>oYDE%7SUw1>XmL9#<1;;=vAO%r?a=oAgt2*&lK#TRy+)-pR5uaut72`3Fz@1i1(8xB@L}dXBsng7o3x)GPhc1C@0*_lJ2hrz(ZFo7HVonLtpp<9ga9gEN`q<H2m;(DAin^MG~O(@gauk}}c<p6UP*4xG2s*c<ss0Hw-4BlSZ!1z1B*TDNdiNUO5f^hclJg%sJ=2~ELH+9~NSup-07du_b-Qh<aNl}Z|c7}KY~@mtV)jq&CXuAaiZLTv#W)(ym3^`B5dZA}W1oSgNRj*@M6-0z)TVJ1G=X=i37Rlxaalj|cvECAT4p;CFX>7oPAA|JBip$^u=Ehm9!SgwnOp5P#fq|!!DDIn6c0;z1U%ZyP0IeY0$CI&7w@Bm}!G(;%2RjKeRt-e)KJq!B4iww`pGdX>4r3Wb}>a<7|uTm442c%<sH#9T~I~<{g7y@y4UaE6;vw1cl*J}Zex2Q@=z8+a73h~U8<r)#DkZ=w_Q$xeFwws3ls(tv5E4O>RjbfH5?N)uVQ$xu)+HAG+4^u?x7oJcM)HZ#+l=z-X2V+G8ELV-c<UBes-}AY{fy1^{BKxeY@UI;9liwcXHK*@MsB|$MiJU2&O0e8j<)4%RB4P;OS{qdTXPX^z?R|8;4e6b`=+q72$fvPN^IlmLWQ#uB3olXbx)z|~l*Imzo4H0vq%4GUB#2detFQlu-BFAu_en3MrUckdDjtkIqq7mL-XiF9Izdqe6Xzu@4t(Tasmf_hzJN<%?H=g>P!!)apIp^mcw2<ok(Y;5*}9gAo;=l<7m`EvZf+J25m%;^wxq~*_9#~e`@BM@p_f-H*<7m0o;kH`jYe=Jbd|Pg`{&;;)nswFF$KjuhIt*u=P693nUi;6HJiO#>0?n5_Edx^@?L^?Q%EakR|#z^{ry@ldgExt`a<G~m<RN#NqYN2^XQ(Lw!<P9Tjpk^P1+U3m)^5y9Z@4lmUP!OdX3#U{q&{M8%(a(N!p6LRG%O%&2g0;fpYhYYPL7NL+;R^kdc1bLJ?dw$;X6|;$RDxg8QF7$AkXn$z81GSH@K@opoDxKT5g&ol2P$boF|}NTfIk5h3fKX2Pzm;=k-cd)R2xt^a&>*{`<y6;A<q)agwyVimMn5f>ptBP%~7>XWW;4)Lq5xn8YIdK;O}`qXbNJ*ga+pRL|ll|V0BQNgg2!?Kw<0&nEBX7HZY#t?dS_sXIGoWpkO{EHs)`JJxGio;@sXMV_&I_x`?FE7^2#*l}qic??bCK8)X_nsGOPkqIJOwt5A*w4T`dF_FM)7etH&jZ-!OYTj}_@)RC_M2CPyfKf|vp}I?4dfP1B7P86BPQ@s`Z<4Aj4rS7X=2hCBkjL{V*~in-ot@f-Yk6m7(?AdW0-c2Cvc{#3~z2jcoT;E>M_-9=}INSpey+Mf3*F&(6X(}VIv)L;dXyJK-={cZk7V?@tM}m;N=AoH?6ThgRjGCB3K6PGk1dqUdmv&L$p&vcly|ccocQUWV`xErH%GClSKrDQyI7rrqJpVTz?ncGRJX*RRn>;j@_Y+`?4;2W04`&;-w7f-B+-e-?}k@!ZvPFOUSwkt*?U>fPDNMc;1d0jqx;P8)9E+^Xq6#x1$3Z#Pi-;i@3C>O~$B%$jV3kYpyG@nmWvTOXctVAHCqXf=&Y(m9p{<Wkpc|Y5b_4{MB3?V<i$I+iu^_*!Ut%qn*p<uZ<7XNqJ@KF4jv6`#y_CM4dBs4kSy1@;1^o5?x<PLn)6b@BQ$n88mQZsf0=Q`_jOJg|9{opbwU<rN0m{D?BDah50cALX3qY37`Gih_srrb&omWjO;IUWF$X*874N|`I%M49<eDd77j~Zjr1f(qf1xav{!lNH;m~_Yhic!woC50#)I?G1hfLDgV)=S!>K`QVN5%>r-Y0NwN0T>yGcs{L$~FZ9WEMI_S*>k3t(X;iMJVwx*xI~j2Zz~bS1m7LaGyD$}L1u!PkIw7{H=^bih4cASi4S+rQ0advFv;nyYHKneBEMvy+`usL^t-7QsD^)&o0+4J`)mcN&hm<BuFq?KV-9;)gh3N=b2&gyvSMoZY9ALX9YF5@34A4l?w5D7#SH-6H6K<yAK&KrHkQrMQG^bYsUGd(R!{9I~!MH`vtqOBKRvdQhk=YNtO-JFK-KLEx&8)_v?G2iuF4X>6#sfS@iG99--^V-@AMrOL~)x>ExTMZME~s>l|bIu}36Uj5-}GGwxoKsQaT&gR3&Le-5p4z!U#%%e2L8BU7DD&C0}U07(MumWFgdlHsUAt$A#^x#VSG9(1GoV8TB(Kh?S@MGalgQ8&_6Ynp!?Kvu@YXLsB-uQ^EUP4C;H6Q>6NjTRUz}8+w9N}KuKCTuuxs6l9+FehibyWIlA~x(-HwX_a;Y=MHb!JG{v-U0J^Pie#^C=P$h)5UvsrHt(R=a$RCD_uLV`nY7UwPLvF?^`S*9aqku%5NSt7dkWxQN(iA6`$la%GD*z_I0Gf3ec;68*}XT{BwS7G}J(EE~tcF3>4qRC;c#in#70sG6(MI<3XFQ`EhuSG1=WC?eb;%?Y)zrhQA%A;Mq+G&c0>%_pwrx@m!m+&GSbp7oo)+A^bmhw`r{COporQ<HHwme}YR)q=g&$+oi+P~C^{=M;ohZcq)&`2!2+wX?ReYgVm1j;M;7tj%A&U_LQa?@J2YPg<|);dYN2M6J2(z-k5JKT4(bX!!=I?CR(e<X<(w&0JoO{P1Ph*uZJoVD+D^%wY3<fYh6}oi2nS2B2+Fz)R<hZUqeG+ws?<2zwxGwmNY}9#}J+)0O&?2Fw9cYvX5v6m2Qdg9`+et!O8#iUQ8z4$-0z!8C&7zOtaT{(1YN2HM+|M`z7Fo1gd=3+ROE?LL^G&{MQbU#E(RgT`Rudg*0Gdxt|=M)jgHkqI7+?e*$02)^ksadXwg;}6vk$EpcUS(G6sU~^9jkPY8zQ0GTtiV`ufN0Uzy1^jPp1LLsFF2TCmbC#q%48dC=AAD9_?gAN3r--JeHeS8@N&B$vaqD#1aLA}fFrhl)NOtz$4Vb-+w<(Yav9D+YkBQ}P-}TI?6>?Hy;y4SEhi>KD_+{T4f&(SSwyBZaP+1@pl~F#01n-Vruv-za{y~7J#wd4l%8U)r3q1R~jo~@=ZVFPd{wP4NPRbtA3P?pQG}Ni_7OuJoo2f`UgFJKlbh5P5M;UUxI%Ta`uCw)4*%f*3nKE0hz*Y;%emQVdutn6M+%``$FhAZ*B`>&9AL_?#o{tGpQ3R<pRlJv18CKNpgE3kdEbm(8CZXnISdUeCKomwSUwZXIpuO4Y!Jc6x>nS~Sw0SDOsQnv<I0R#a6m1@4VQ>oAE=(RHjx4rVnhhJqkGm;76VPB(lkLrqX0U>06wEc$v$N)FYIKg-TIFx6Acz&ews*xWW{w^p5um^iZvFj*|NL<Jv3AqA&KTNMIi%v_U-@pJ58#DaXCel_AF^F~k}}09Ym`|sV20xO8&#@PlX11(7zX5FvfNtNS`D+>jmg94YB&Qxo9ueI+DKJ?0XFqb3C7ZxH8x}o67)wnF@ee-D%%gIHRysxjX#K)nr?q(G?rAGSUZjEmh|=QJ%CU_)9Mm2Db?Uz6@-u(BI{ps(VKZElat4$gaRPq7?`^##kb0LHy!SC_3N59VT;<3id;0T8|)1-$4vVo*oCl%m0J^y1#`J^;Q%ZrxuQ9h)~m?6kE`8mCr~0V6#vxx*A~K72BmCb)RxI7la+tc3BobgBQ{8LRFji+4#z?rtJ_pM2Z}?aLMj$}Mwk8ZVX1KRb7sx2O!3R+4brWUZNmtq2~cab4p|iSU~GGcoUU_d#WYq{3l~`e_=+bnRuo<1(?Sj6bSFMn^wCYer%c>51y1)Bu7mRtOXTjQU9S=swhs3h9v390%-5(<8#H)pKla#K9_2Rpv4y}9LURjSjErvW*U-Tjr<e_Dx@a2)g{RtT|I)Lz+=rbLSS7yvW9T(+!6iPGU3ozquYJtUZZad77nnv5M6#+_ZuQ|8$T4HnbYl@e48PNqS^N>v1|_txS^P>+J@{ex1O|%Kyd*`&Dx4hk6n;t*`ckY7-cMXipTooQme8XfE<GaGQ>i%xnP;&K7gj8Jz=}-3Uu?F|y8L$I+pNDJ#!|;$;ZyUxn|!{JBWz|~Wjl<6Ix0tal%L;V0ZwQ{>ghgl6h*fg6d!~$Pvuuj01fuY(O75B17#NV5zRun5v!N1d*P_NZl-t%dIaiJ0<@5I(-ZDjn#KluT492k@=Fc!sYFYINJxWBW#m(D`DcjeHW@w!{cS>)hODP|tI*w%%xLhS6{8OiE~Fc__&I6AGR8{@^5$A>?cc2{y9N=pb<-rTn=T9ENN$Qc$7#*o<iH$`9G0|>o>lXf$U#%b1%>95aTmQmkqPUzR&lrwXn2o`g@!Iuusp-W0aD?9orXpQ^@hZa&f0_chX65%fWg$hHeo?-GRIV&=v2ZM1QV-n2>79fr1~5_&L7^k%mViwG*P9_ZwG;Nmbc?ynb~Z@;R$9zKG!e7Cs_%Z5+BGAo>Lhx<QGTpU>4d=zQY{@eLl73z!oX78eylAV*#ivogqH0x>gD_0-TOIZzi|=mdKQs8%BB4qj9h5WYKqBkg#@iIf_%t;5C=SM)3e@qJbi%mcSp$KaOcH4#Hpz_W0AZ7GtgY%_@pxuB*PssfB=^Zk)zAmELpJkmKA$E}Bm2ugaaS2Ey`a=^akm<xNa8k_X*GD|IMO1}2Du>fym(MQsrV2koiB#$B>kI=*k~Z}t?$@`zs3LGWG6mEf!yobWXo&TdXu_AnFV#H@IYj!M%HJ3MLV9XAGpALQ(C32k)^=ha0!Mg_9(#;|Rw?bJ2(J|-~X{w27jbD=E(1S8)y(f<V0WJ!SK?Rvg=w+ei`nX-2@A#Dq`Ail~b*IDjJDy#qeY4eW!4Rf3pQxh`IFfjDC>eqae%_-k{jcP8}0oYZRXrRYobi_h*6jtzn6zk!U4h2P>0LnW>sf_p%jKh-eB&JN#pUtw4Stn6EMT2r?1}6M4BFpJ$v|0U<S$5WMX|5oD&1z1m>l%_24;0=g%+^Qs;7)w&nWD=lX0>^#M7I=kfz%X1x$m5~%vDGCQ-mW4(2`$hP+1Rx793Vc_EM68Y3PZV*nCe8t9%O(u8iZ2cJ3`m0Xok%ADm~M&5MT!I<gCSR8lrPRX1%8{gO7sC?Im%7;|0-{C6`^+_48@JqlJOoDrW(%`8<<yKA*{R7;JUgwCWiP*gI1AkjsrO}|-HFCxB3trDQb!aa)F!`Rl6IF)(Tr|dEG-{Zt4<nX--BBkeUWzORlLx(?IP@=J9KIkB`T_3!OIvp!FY)hbRtHoO)^djc{E6XHGrs#t4!7o7{n+N2-0USZ48Eu}N%GU`!ap9F(HNp7+M}^<u;+KAp4Z&0Q&g5Ug<j-#CoJb!iQOJO&#K}Ro>7`Y_kGE~YCPco=dYg%g=$j?WW-!qZeSzT;s+g7GnMnLTt@LNdC*w9x$c3-@*`O3)W1-&C+Z$P-6!lmh6_Ym=*xESim1dsFH%%cYAcVM7rfurIi2PtS1G4sjKg$pxsQe}EPMt53=Y!u);?$>NlH7q80%&(eU*r9$xGf7F^VrfcK0<G`Ghke^O*Ldtn@PF(2e6Nrt>ZVQO(Ei56*8Bk;G=VokDRJTxe)Lrr54m{t2?ItfI-<%9?K{Dk(DJMM_@gz9#SUc$wIs?{8ONO!YM8|+bk6b3tWFF?YioCQ!}P~xvj^kBzcZwroPmXg&x+BvGUmn&rAp(8t8Mi1$K2tRCVFNVV#X#xN=smuuUmBhZ=jjb=NUm>cdksywOG@g$7ahG&k2d^#h^ENGw%&19EfrCfRH5y}z2Lbo^1(#}M9f<UlpK<XdGOElK4aVZ`lexsTR6XaW38K;I@4g1m32DwJ1c9y+^qkgjcTr|4w9%!KDC|D%HE4yuFhh7JSmPya`Un0|nWti+ox`s6!Hcc%)UdNzDt*$S$57T&$#wJG<#X>hM?hw_>>jFeJmd={J(W5t5_9vc5I-?EqJY(*-uzLWvHNFy$wDA)dkc*MejmFazhdKE|(xzUcLgaEQfv?lQ`5lCTL%W0;&r&pBaUCNyvgQdW^i1FR(K`K#_8%sFsJ(xG#7X(9fPym#vK)*E)nyhz}1A44mim4HuOJ_%`Zl)z;_9wEfbGe;jeEi?;)D+1Zm>TF<eq=l@x1z>392RE+DISw7>ehd4>4EK<bU$0>nv~L*F*E+3?6qae27=7OC2e}5GF(E>x+4+g5UT{9)gl)n0i6ywS&FZH;A%&2jt0_47@DAUnfCVWIyKcLdtqPjjR9qUb!SNLJ;n@bf5PM(&y~@R0ke(monqC`a)IlVLJ&WK>}V*#dxrzVKrK?++6WQG(bPxFwB2s{?mC%{_P;?oy*G|U{V3G5<6WbbPR8^Gg914Ms;@#<hyl5E)34B!gGqcO(7oNjWZrjW7TCK9+`=FjTyu7Q0)ih~*g3nacD8Sb$<PPm`cTL~J+fkHiEy+Sim%q!-QF24wo*=T+_D{P?RH3@MP`Mg2?Op!OmwSw(vB6=Xx7sK5Qf35<hAM2u-~DcMFZSZ8foHv^BU*M!6AH#2TxA$7aMare{`qho2<`sTcr!s&y~op``fKi4b-+}=+z7RReh&yMB!juNF2u#Xi49u0lw7SSdISMQLGhnI-ROex4yu|ov}4oyO6UqZ$Fn?hml;j^3+mr>CU<H;Dgumx`!uWA*^7lI5b7dw+zZ)K_p{;Y;-LBAqp!!@}>NyVg_m7nPs1jec&&21U2C^%?2J!@v~T9FYR^H$;FcG${-r88rP&GG+p-YUZ%}nj1cXviqx|yV{Iv~YN43bu&*rQB=)Uv!0?1?af%gESJfuX6l2#vFdHqb%8ByUWZ37(q_iC9q~KpRQOFib*6Tc2`WCCqR0FA?)j$8hc4kgvaJ4X<JUI;kD6RCQcfE1`4Y*QV*tL`1)|}BV6fLgdvNm616Py6X7?)6Vpxba06})Jw+lrFKy?XIOBU@elB^+_y>$8|LCImrDjb>BMe~Pq}F(+)lb6x3FXrT@>IZ!_~+~JDrwJG1DwGeTyvMO|FR@2}a1Jr*2P>?obGuzsgfyZr}XMDwLi^gHiY~i)aQZ9!sya$52tRrI@bL&Rsdhs@?*%<$nH&F}P%0tL5fBdw6nRnYv9o?cEX|4^X37mV0{iAT(geat4!x}@mwqK!*UiH^U;AQ4u`w~RuD3r=mB(T!*0EpE?mMrOjPWD|tQA{-pOkcE92cLX+A(&(m47gj)UF{7(jqRkfjE?49Ij8A3#VmELssE_zC&d!fT&uEORGT~~Yqc;TUK}~$7_%FOBH~a%YyOb?cuW+ld>=3q*U3A}Bex1TE%dy4d~1Mt9EcW*s7>lj{|U=`WK+}QR$u)IsZjq^T3G?*2JN=ejnZFNrM`i_q+>mV036&ZfSJ0eDy<*YBzBAJJVa{4WAVt^&<#7g>ZE_)I3sQ;>sWVM4F4O~Jat74nba_<S!*+vow?ij8zbIq>WOp44cPByQ6gb_kdvwFatk$uV$+_L0q*WmPHl`{KUx!7M`X9o%{a%2MOTNzI0a}cbkJ}25wX`1Q8aWyFAWeg*t><OAIdg2j(R<T-6R6`<sMkr)5N&@+`<hyfNpw6?$yBeCA$z=bK+oW;AIreqv4Pj?jD_&wDjnMt}Kb&oND1&q{?&Uy2X~D*K6)U$TvyiLl(!%Wa%cNsY33Drs@AnE9YB(evZ6+$R<xf>*fqP)u>Y?gS78ucdka2c0JVKr#mYSu}AcIVm%fNeo%ywr@^34@<&JUHGHvx7fE>DekHH307Q)eX)@4cGy9v#j>dK}Cb^}o8ALAw1*ARz4nWjV(1n^Yyt~*+;7M*Y)oieg7j$F9eS5lL8~-#(jpT{`ppWZ98HbLZPg<Y~>3`J3MZ7;f%6s^24`H=u1P&l8+Xbb=<AEdqeT|Ou#yqI6tQIhpbu%Cn)&yg*c~(A`t$X#cDi<xbtNA9StvvPFIWV6o<m^_OClZ9E=M9$u(Kl>{`%Kxi4%i9hlbfx$jOJuuabZ3oXu=tM13vHiy>E+bX<tXD>cb|7sKxR6WIN;>zHsDl(t~O$K@<u!0xXxB7SJj=_5J&R3RuH|d?TGw+wU3mFooK~Ee+!6=WI|!j<wZ=+M4p(EQk;!qeHBdi2)Al5iZ}sWp7%&Tg0d=|5VN~7<C6AZNq@8Zk%Y-+uT5jopA;~q4XP2iFarlO!ho%I+mIYogK+`H~N#|6>j=don;Lcqj4Iea%@y72;bOex{LDI(zjb^D_|88J7KAB?gR&ZD&5ryM)MmS9+Eu1QQzg0xyX+`(FVG5$YiV!PAH{Kbf(Sp-uKLB<_rr^TG_9rVhcKKh@OJ64*F>T)uxQ}fu3XRkZSN4?6v)~dzSZ=J=nz!kU55pZUxjoKAR=GuIXmz){Ku%eScc{)}T<|?Omfe9^8~KI&IQ@YRSKpsZD=jr^|44kQ=eOlXT$}<n?X$<dzNnkO3!S<%Rd?;O@RliQj3jZL#SEVJ_0@+>8(owRUN~r0qsZuJM@4urE;Gdv!qUuBAMrCrGPkhuU@JXFkH7maf7a1j(4Ne#ZfhTn8n2g@VJCbnKCr`(FA1=&S9czj@4uDE&LZ5K@siRWWBp$1gaZO2k#oT3n;(S-%{GPcUg{nzU*myd*Ki#~QoyOtww~wm82W{nFY^1xGp#=GS6&0x~=jmtjr4P>fLWDR}bMSDtD8yOanpyBK;_7WqrXX%+H}9vP0fN!On80`NZ8O>h)#QYS?7TxE;8J$>$&)*QYOR8$Uyc-6JMyuK}-FJBx*N++xiS%dx1f^el8ux~D5l7ouF<b)c$x#zK2oj1^&Q`Coy{5^Jt*`jXE(*vG+kUnC-oyCY!T8>It7z@5V1!wE*nH0Kl8vmLFzJKfxvS!(15D&5u7AITT2k&IpV1meZpeZ|OVxUoQ6v)tra~bw%dImM6QeS3U!&s*iQhdi-7ECh``-DpG-he-Zz;TdkLir*qxC;7Q%~mS)N1Ev8w_^lHuxIIR6LH`nL6WTvTJWQ~StTGu+`3Rv1U^8VyOXfBYA}JY&%Da7^d7qV_cFLK9Cw>m>UwQNX)SG;eUTo!^8asYL=-1dvi}_C(4KM+<ZL%;i~-x~HqcH4)YmY`YuDg8=^WasF3h|Fs!U!}J>6<a^~3<i8`@5$aBK)=Tm=u<qljlHMw1B<-jkA#^_aa6uI(>?cgBmTKhZJ+IBSCk6?O*4{`%gB5v}V}Pzc80t|JXm;2^8<E3({KuOTD|15B5*fYLuc$6$^(p_vkZ?PqC-Ngx?!D-!Q@=lS2J{dHZboQ&eELi4ji78n`dX2w=zmoidFm8Z8*EB$TsqNJ?wB7mG#O-N>MLQGR>ePv9UGNI~TZqa#L12P}qLiqBgM=ITzy?CKD7NJEGEDnXH7dBezOR~Qa{OKC~QaWj^wtIBWm1@XP<w0cKVhBY#e#b|ZKl|PZu(UJm-PKs$Rf|dMWk4E!Fz-O~OA+K#hN7(!T|$25F<SiQ!2p1j8?3CWEnLE6)D*0v<yI_!U1u1jm*2hmMQ=h@b#1aNt4Z9Nxv1AEsgh&8;(L1|D%227_UQbh2CRPAyn4P7OKI6M)^z3ae$`E$EQ!WBVmdpNENtsZ3qb-ZxAAfs^T1UF@y%+qYTd<_zg#M}Iu+IH)zt<WpfXkWMc4#OHrr@WxB4P&k*Upx{y1DJYGd^-Ew9?%M6eEP`E$b&G)gSvJ9?I|mp;a&tKYkL#rJ*luBl{!tdKm|ba3BNM4#TnL8?_e0b9Wh)8{ahMFR_tTs?i5m>L28p-NNbsuJ#SZS?QM4dC{p*026Sji$>tV1f;Ol)&gmFaXjrL<2!gMYci1aeOLQIIQYyll&d^aUuEW;x9nHjt>iVA~HDoaWL;G!y(p3)INRaCio(?8I>s^Lyw=ni^*f5r-?8;SWnf%9t;S{sak3^1GH5~L&J(n07Ogaq-0SdX(}EM!9bA0KDdR+aOHAFVnlT0u1u-GHfFr~k=wj~pba*n=~QODoMO9Gnct&*IxJLv8yYK0)`E7T2r4o#f_|42lRFC)Ri{cPh_r_X31Uy+TUD`PV5yEpMthGY?20;8h5|2D81cAZAZ56CS8Bg0LSLMM(|DUr)C@v@c$ujY7~On<Cy*quX6sS~M5LChuT*)DjiJC0z{6|!z}Ntogj&9PXdK9ur;8ZZOh*KOT9?0~5kr7J;f4!{O_Plrb27xa<B+Zqjvd3uC}jW@ZL>PW?^w09{S%Huc(>`ng(m$nMsltL=3>{A*BYqy4}Wuam+;U|;3s3hy6UR1A&K?0RizJ6&BB}R#?uLE%q;3wNdBpnTF|CIB~RfV|CW|?vf0vWBMYy-zMO6f8<jgdd?LjKFCV(AhPLTA2noE#mzQ?%qp~FhNKc*1SwIi!UM6p+qhlWZ(oXe4<2EORiXi`SqMn+_A0v4L>7?6yZp;8mcN6%-fJ?$L`zUf-??EQ($LN?=F$39e%h+`zjE6IvtX}oV><kK9Mhm@6Qj$2l<sUB&WGb76tOh9{*#Xf3%EW!sI@P<t&%kiX()HTv<lIPHG+5lDc+2kp2v<X?04P<~jX82-J|_=`R;>Jd_<V3Pyn?J3I2*xkpX8L=G-rg7GPeYIlPCIh(OT);5P2a>_uuB-V1bDBLLfg#@u0wQH#}Nx4I&c&YGtLf)C(1DI8}5MA!;p#ob(XjO$(W8VEv<>)hO29{)$4vMKDgaLg&b)Za38)Ph^n~$~|_ok)|-Mi|R%Q@i{G}GVQur!SCZrYIU$f_d^@ySjQ>*!Ep9t9s^LE?qNULl55I37o!}?cm?^RUfJtv=t{?!olhHfkC$B>l(uP<C`uU`S~TaCmTi<i>E27r^%F;84znWzrQKR;C95@YDsQ@O_2SvB`;`v?+;cz76n`6>BDwrZGXSUR2L4t$A0nK$Hm#z~RM`z0oYBVM7J#8e^&G>9eQz$;VB``+4qL6HM3gaCZ+&+(cpf^6JjB`anVO5Sb_Nsfzl3GOM;C*TlpnRxmv5|~ua-RVE~U^7Bw(Rtjcb=)lB&9o7TD45IV~+>bOT#01*dlYXZMqemfdD~`~pR%+xSwop+X(T^iqjAT!dm3_D&T#=N_ey4=O+}>K5ou{+k|Na{)JOEmKcL4CR$Q`0k?Ce#2|6W%|Enu{&vE6pZxKb*AL*RBF`L-2qm>Q$$Y3I-U$R?}(7xQA<=%r_UD}7^?9v5@EhtPH^>MDp`Sp{>Ue()rN}h*8;(p7$KLtT$x#alWcLJy`<)!xM91#3?s3^oYw-2f*R$|gG0UYB#jVJi|k!;NR4hq)C;vWaxEmCG{+>&TV%r7)DVJ*z6gm1OAr(2T#@Pq=EyrnP!Pkc|Jb8m!y46k93jDmWVTZb_}AE9E{t7h98{K?)P(KKp}$jXZ`E#13y1qHzE)aAQeMNS-Dsm7ekO<;Pdq>z<^O$_XPsE;0yB<C>5$~&<5O9F)2813tHIGmGc8Wglmti#zWO!^4R)l3H#DDqJ0K(SGvZf+KgRPd6iaU~Ms17dfwPO*V3RWJJefsxQ?aEfL5d`w6RvA&4*!9#HVM2f{~?Ahh-2$KnQZ(FkuM{&sw`1_FnhUCbpNAFeH*L}dqkOqS)7d!%J4$4rGt`zwhZVCO35`m>@1kn`db>yPnE-obs4AdWTKCN<`g|XZ(~w`*b0LO`f4F}RTEqghGg?A#_E0|>R2D{fQBMJF#hn@zD#$M=?QI>$d+Mnyh1R-q8XBO^k;3Vi+z<b04TLCkYmKiVKroIvM-5s44nP+unL}(rE|CuT;I0QYFc3S9Hp%9tD!G3SN$~PFua_Wzep8Xn`{r7GA*Ic6jndy7!7I__T|%P0*P`cM5QuDMx8$-mf9CGB$0?kMVq;Bxl-i+riG<;ckYbst=u;RW=44RDp;NfnkZAaW`ho8lJMZ}!K!z5mX3!>oGb+1P9jO6(;P}am<%6Y{93l@X)NWVfwZzr0i{x0A6V3u;7q@^x(tGuYrtk1eWdm+{9xlIbqX#vG^(wdaYP!w?3)m^0p_G0xA3RJIDarai9xL<zv=LwvoD73&|8Q#>rGT^_;0)Qh~jmVt-cr2N{>3iP1F5wwr$jj;O31L5ZN%w3)@&&Sjm58eWkyBk1_chgPw0WtEH>L?P9jL&aSQml}g26Jm9@(^9PF{YJ;7sv!W9?J=_LWoGo~asT-meY3rV?ut5QoSVr}yj+28%rHGRj4mlO8GjKV3kG!=SI&?_@#gkC4bCjl44DpJ_UBsisv$qhy4Q|F;;J|V+1Hib&UOtU61X2h6g0_M7j>6`+UL=C30#O*C)9A=aRaON#0S%ONrCqP1uj|(-h)jp{EyYlfFIb!RLQJYvUdD4eJjXEIZhq0-mpQvBrpif)wzONg9g4vk{hH`!D(4IgaDAJ*RH0kMZ9bI{-EoOh!q;l8&A7Qz_JWD{d=E_C(oESgiqLs(qScmVg?=SygTIMUdDUI4`cwVV--ob^U@3(@SMg9Sp~?{+%ktJq$k4~ma>7GMxc)Jt!$*Rf8+mm+d;;PYUK^Uwj4Ah`_nCiaK=*f?yu5X4ew-~l`}cWdTb|8UU<xN*>w$I|5ruZVnS7?ji`u+?okKaA^1F(;f5t(5>LwW4ID~wFy=8jp^kt67snJb@qsd5&kz(v@Cz~Boj%5tLj-i`&Hv52p06yY>I)U}4E@%#*#Niz-N5l*D9yOJu4w3es4_T%D(L|hYEe^d-dxX&1ff|JC#SgS0ZX2D5N~n*N|1n|ad$7tbTaSz600gi!w*`mBR(V{EF$<hmMJre4BgqtoP>hyG>)&^SFkb0Yt;!b2P)e>f=R#*s%9_FLY!Dw|Ec6{9Gr=QM%66{fCQAoTTZy&NutbVB{zmC&4IP#}r?`%<e`S6lGMZ;JY|?My6+Y8fQ>_Tfh@Xw2C)b4{O%<HABUEobg6XDGm>C`Pt4k)uLCX4dDBo|Z0X1DP&xLHUMym!90+W@Nk%E-gAjiX941V-sS|zY;nd=ULa<$MR<qO%}_zcS9$lT`Gtm#BiHl=jFFg>wrUV6H7R+l}jj#alwEg{Q|C@A~kXhJ|6)Y_tDC_t^A#%Nq`6RXMwmUVNJ@>+^^qt{nM&#w>T^)A5kAWc_OcV{!6+}GGLgeXkYDj1Btix#Ei#41VaZwxkoxMjbTZ?ux-@+@H<e-ON~I&?Svl@FBRhLd}P8d}ttb17l}<j+0YWs2+h)j9o3hS8#jtoi6i@!hBNjjME5(`Y?gz)22%m}{+miRRP-pa|@)D?%J6Ey|5Zgp;9KWJa_@7CUZ3s0na3giiIdio>PCXBsBu2I5I)_-xXSF6tX~h+7nVHOiIu3tj+@ejJ@e=O%q6y!>Yfa$Ot)c-t$bNvd|`v#r*THW_j;9Gag9fMcWCTT$jXyz`xde(saCHq3c|NTHg3<D<D7h<ifOYD5j2P4atCD%z5K%D&9lzwwu!ZMEI~6F@C;`j5&r1H0B}ez2~yhC1(%TrDR3W7OdU9z1;cxBoMT{|4kFqQha0cbDjur9c+{Xpsf-F6wXCTrDkVg?uz;3Eht8K;DWA3_M0-`hk})O4BRFY30&QESbAPtzvU}o0b5bt_edW^^ONM?3wr}-S{5GNB)GAJYMeAGzq|DGLe?y)N01%D>$_5pEb+<+>qa*mi^W-xBGfZGh~&5UxPKnsRWS7$J+bDiD)5E#l>BTbg?P&q%8a2pHh*eH~~2pJ^G@56{P==_YUg!d^sRBI3rJPARH<F%L#0Aia#L}D+=&qbSy7y;k8)5ZK~emg=hG4xnulYnsRb11AH$X*)zg7=~GBQ7NFjo--Vy8;Po)G)1(f6J;8s3DC;s5vWj^#(M-c)!tApYlt$nl0h%uX5<wMcv_OzC%>t>50W!F8tyaq?|4cz)l=J!pbzMz7B%*kz_21)aCg6RAgxq-6rd;%9%39iO`lkZm;U}x*8yFxCpxZgzC4dE5t3TjG?2YDTAO4~45dSn56jI-4M1$JQScPld+4QWZdS1}1M&Y$o!Dc}2co~`Qeb~K4uInnXQ#~S63@)z#Z%DU&o&_t}JsWl2cAIEH|88Y@HeDV%-XPW63#}s2Zzuc1(2w0lp%Znkho8Jn+gDtSLXfyJ?~<z2zbj0jp6ZQMf1`mDHAX*%_mrDs2avzZE9^k;^x^cqQL-y1)J@k%T2bdFlYPG}BdP)#Yer;O;6Na9p%%^*<1gtCSbqLP7Ktg%O#k}H7Lp&8vDPXEwSR-6VvTDqN>jj!O2NQ-kYrlabCXr{ZuZpHiM9q<=GYQ}yFj0bHpOUtc!SOn_E^koL%%g}tkQIE$&eTgt1GdVQ+AtjEtmGwIHqz|H%IRx)!xcy<%thIn9uS72I}yZayp@`ex6Ocg!!u2KL-^{1=Ad$NbJ69(<Aw{BkDOXg#N>e`km))Hb`-UyXq}tWHqrVo=m>@r-`$M;+ZMgygkB<UA5yPBwUg%=ARd&e&;tHh2_@!0EhMR-+7k@Tp*G_T_GJ|mq(EXiuI-&SUlg_bV?175ZyvcYYaUAw=Rb;(*DbNPB~=j-D9?|R3JjO?j*%NO>}*<`)_5mrF~V?=Nzzv`2~wrQJbc~$*Op1S;GyOVSn${={WLF$#TbP91!(Z3_V^^Ptq<L_yTPYmQYx_ZQiG$T0G#w?YEp&^3nj&i`I^$D7`_(@(4MoJW&8k8FxkkAL;S{Q0Yuh2cG=M&LeX=r<qM_NjG@@yBg`-WfOH5<?zu;*dLB>^Do9+^hDf`&PcI=eXmTIEEK1UFd#2X{c484<`STy6fGvbzDL1xcu{cT4R#tR=1P7O#=IfB(ne0Xl=6a-@{ta%;@boALP5Q-6!@+?nM2i-X8RRQDOKm9%RQuGkk%*@nayTlJyQW3<{%)MF3m|M%EE3e(Z~$FSalAwCXTcl5q93s^6`aLbXi<MfgSLuuI&2q?XNhaOrV?{sG>H9M;*EcO2V3W>4PvHv?a2irK3d;8vhX5O?vc}Se(pKDYK}O_JBs>-mt}6qge-JZOayA{jC=+MdOD30gku5lVQ;EH#b>v^P}qubzrks2`Zga6U$Yi0O?rKi-MGteY3{7G2Q)~<sba_l(*La@dJIK)0%$9gI~f!aI2d*KrjXcsa9RB0&X=a<{ia)mVJ6pc%t$0VJce6TCY-oIHYeMT}cRtGRlZ_g2I@-uJ2vN>ba@`ef6Qb)K`sMkc!kW==uB9_n~B)meAOS%;4R_n__9xb?)X;Jl+DIb?w33GB#wEbicN6G|(0b85QFY!ULG@)JE2J&AY2E^Rn@P%?qcg+$lt>wQ*?)qYS$eG@DQmYd4dcHF1-O&Zdkh#=;qv{9a-FG5DyNJ>{_51-4hch2^}luT@A=PBuCjEoo--d?t441a4zXaqi5$Mi=kJD_u?DP&8Z0E}VXLdQ9%{?qR$?^t9=WS}&;0aFQ;h=hd4dE)W#<+-J~`%C=D59YW%u@tJQVFu};OkgANd?f-qr#|zA}v#`d}7{5aG-CGiW?I>xb(T9aDe}7iITbG@QK`obz?g7PzjETA{N2@tyaS#jc%R$%Fehcc^6MFOLGV>dI6!}5-pu_)GJ!1u<r)^H5bQx?FP*>gC9(T$Tp<|{nTEP{8%c?Fj9B(##%n$!!QMPETeMQu<?4Rp16yHe(`40EgEs?>HvVttCV@izekN^?sLD?*lE8=?8J&@tXskseJN-~RWs5lH-v!Zqvo+k%mcK3D*a4N6b6HkUqI`Ak#|1be^``<pBFu^M;uwUW*4KQYCb1^-=c+hY>#T}O1f$wJHZdeDzstFZHXhDI>H5R0Y652z=6$WG?8Ux6x5RYuFZbqnXXh+|j%>`**VL5GTE$9cg>q~P3-_ewEI@Cz(hWn-*x8g4;&f$v5qf(_&m%f@w71td00z7{m-uvkq!qk!nS_xFd8*1-;=;=P&(M_im7FB++$JXw$y_7pJEtkwpU9vI+x+^aAV8cyKy{|ZQgF_;y9p0+bI_qh;DPb?T5l=?5k`U~(UU$Lb;Km8>wm%u}U&mk$R1#1%C-QW>yO>*jN&gGhmk_$bhzLB2$195#4<w1RIEGLR3es2yox6BJwq62HeGZ&=p7{07A=10=#)~RO^%K#lPgg3ni)M0<++{+Y;e$553+L3m2ZkD2;!E6F`W^-fNs>)7vh;8CuF*%<d~deG?2K#tsnVi427W$$1}I4(iHSxDEiv7r*O)z2Y3c0Ja`R=SvkXZUD*GEk=kP_20a56d%){UJClH(I#dN3-abAjxv*O$+O5CNiWM{Qq$dE)RGhccNg0yGg-18~l66)_x`pa$YbK`U`0aWt5#V3>g((zKO%EI17ecYpfAcyq}3SHAFwO{`q`I$Us`aRuJ>Ntf!&w}7Ot(cRUkr(T~rPVQ%p=uk1+aWvA=$`DJBDfERO2b;(zb+;XrF`@PdSry#&Xm7^<mzUb5J1~yq6O=QesQ}_n_1hQ4E5_E#8LTw^LTwu'
+_MORE = []
+def _more():
+    if not _MORE:
+        import base64
+        S, p = set(), ''
+        for w in zlib.decompress(base64.b85decode(_MORE_Z)).decode().split(): p = p[:int(w[0])] + w[1:]; S.add(p)   # each one: how many letters it shares with the one before + the rest
+        _MORE.append(S)
+    return _MORE[0]
 def real_name(n, said=False):
     """is this word safe to greet someone with? said: they wrote "I'm ..." themselves"""
     ps = [plain(p) for p in str(n or '').split('-') if p]
-    return bool(ps) and all(p in _FIRST and p not in _FIRST_NEVER and (said or p not in _FIRST_WORD) for p in ps)
+    return bool(ps) and all((p in _FIRST or p in _more()) and p not in _FIRST_NEVER and (said or p not in _FIRST_WORD) for p in ps)
 def plain(n):
     """"José" -> "jose", the way it is written in an email address"""
     import unicodedata
@@ -372,7 +462,78 @@ def cut_name(fn, text):
     for w in re.findall(r"[^\W\d_]+", text or ''):
         if len(w) > len(fn) and w[:1].isupper() and not w.isascii() and ''.join(c for c in w if c.isascii()).lower() == fn.lower(): return w[:1] + w[1:].lower()
     return ''
-def guess_name(title, desc='', email='', vdesc=''):
+_NOT_LAST = set("""eye beauty music fitness golf yoga studio studios design designs home homes life living garden gardens kitchen cooks bakes art arts travel travels tech media films film photography school academy
+church homestead farm farms ranch crafts craft creates creations sews quilts guitar piano dance health wellness nutrition style fashion hair makeup nails vlogs tv show channel coaching consulting group company official world store shop tattoo gym""".split())
+def clear_name(title, desc='', email='', site=''):
+    """a name that is plain to see: kevin@..., a channel called "Monika Hoyt", "Hey, Faye here!". 2 of 3 Great business owners were greeted "Hey there" while their name was right there. -> (name, where)"""
+    loc = (email or '').split('@')[0].lower(); parts = re.split(r'[._-]', loc)
+    tn = [plain(x) for x in re.findall(r"[A-Z][a-z]{2,}|[A-Z]{3,}|\b[a-z]{3,}", title or '') if real_name(x)]   # "TechToby" with emily@...: that is their assistant, not who the videos are about
+    ed = (email or '').split('@')[-1].lower().split('.')[0]; sqt = re.sub(r'[^a-z0-9]', '', plain(title))
+    agent = re.search(r'talent|mgmt|agency|manage|influenc|creators?$|represent|marketing|digital|brand|[-]pr$|^pr-', ed) and not (len(ed) >= 4 and (ed in sqt or sqt and sqt in ed))   # jonathan@somethingmarketing.com is their agent, not them
+    if not agent and not (parts[0] in tn or _FREEBOX.match((email or '').split('@')[-1].lower())):   # tony@prettygoodagents.com for "Master Samwise": the domain has to be theirs
+        host = re.sub(r'^https?://(www\.)?', '', (site or '').lower()).split('/')[0]; words = [x for x in re.split(r'[^a-z0-9]+', re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', title or '').lower()) if len(x) >= 4 or len(x) == 3 and ed.startswith(x)]
+        agent = not (host and host.endswith((email or '').split('@')[-1].lower()) or any(x in ed for x in words if x not in ('channel', 'video', 'media', 'the')) or len(ed) >= 4 and (ed in sqt or sqt in ed) or ed == ''.join(x[0] for x in plain(title).split()))
+    if re.search(r'mgmt|manag|business|booking|agent|press', loc): agent = True
+    if not agent and parts[0].isalpha() and (len(parts[0]) > 2 or parts[0] in plain(title).split()) and real_name(parts[0]) and (not tn or parts[0] in tn) and (len(parts) == 1 or len(parts) == 2 and parts[1].isalpha() and parts[1] not in _NOT_LAST): return parts[0].capitalize(), 'their email address'
+    m = re.search(r"\b(?:[Hh]ey|[Hh]i|[Hh]ello)[,!.]? ([A-Z][a-z]{2,11}) here\b", desc or '')
+    if m and real_name(m.group(1)): return m.group(1), 'says "' + m.group(1) + ' here"'
+    w = re.sub(r'(?i)^(dr\.?|coach|chef) ', '', re.split(r'\s*[,|(:\u2013\u2014]|\s-\s', (title or '').strip())[0]).split()
+    if len(w) == 2 and plain(w[0]) != 'ai' and all(re.fullmatch(r"[^\W\d_][^\W\d_'\u2019-]+", x) and x[0].isupper() for x in w) and real_name(w[0]):
+        b = w[1].lower()
+        if b not in _NOT_LAST and not re.search(r'\b' + re.escape(b) + r'\b', desc or ''): return (w[0].capitalize() if w[0].isupper() else w[0]), 'channel name'   # "Austin Eye": "eye" is an ordinary word in their own text
+    m = re.search(r"\b[Ww]ith (?:[Cc]oach |[Dd]r\.? |[Cc]hef )?([A-Z][a-z]{2,11})(?: [A-Z][a-z]+)?\W*$", title or '')   # "To The Point English with Ben"
+    if m and real_name(m.group(1)): return m.group(1), 'channel name'
+    if len(w) == 3 and w[0].lower() in ('mary', 'jo', 'sarah', 'anna', 'lee', 'billy', 'bobby', 'john', 'jean', 'emma') and w[1].lower() in ('ann', 'anne', 'beth', 'jane', 'lou', 'jo', 'kate', 'paul', 'ray', 'claude', 'jean', 'marie', 'maria', 'joe', 'bob') and all(x[:1].isupper() and x.isalpha() for x in w) and w[2].lower() not in _NOT_LAST: return ' '.join(w[:2]), 'channel name'   # "Mary Ann Ker"
+    return '', ''
+_TITLED = r"(?:(?:[Cc]oach|[Dd]rs?\.?|[Cc]hef|[Pp]rof(?:essor|\.)?|FM|GM|IM|WGM|Mr\.?|Mrs\.?|Ms\.?) )?"
+_WORD = r"[A-Z\u00c0-\u00de\u0141\u015a\u0160\u017d\u010c\u0106][a-z\u00df-\u00ff\u0100-\u017f]{1,14}"
+_ROLE = r"(?:owner|founder|co-founder|ceo|host|instructor|teacher|creator|coach|trainer|tutor|therapist|artist|author|photographer|designer|stylist|consultant)"
+def person_name(title, desc='', email='', site='', page=''):
+    """who runs it, when two things agree: the full name in the channel name and in their address or website, "founded by Jane Doe", or their own website saying "Hi, I'm Jane". -> (name, where)
+    Two different people, or a word that could be anything: nothing. "Hey there" is always better than a wrong name"""
+    sq = lambda x: re.sub(r'[^a-z0-9]', '', plain(x)); loc, _, dom = (email or '').lower().partition('@'); dom = '' if _FREEBOX.match(dom) else dom
+    where = sq(loc) + ' ' + sq(dom.rsplit('.', 1)[0]) + ' ' + sq(re.sub(r'^https?://(www\.)?', '', site or '').split('/')[0].rsplit('.', 1)[0]); txt = (desc or '').replace('\u2019', "'")
+    ordinary = lambda w: w.lower() in _NOT_LAST or not_a_name(w) or bool(re.search(r"(?<![\w'@./])" + re.escape(w.lower()) + r"(?![\w'@./])", txt))
+    many = lambda a: bool(re.search(r"\b" + re.escape(a) + r"\b(?: [\w'-]+)? (?:&|and|\+) " + _WORD, txt + '\n' + (title or '')) or re.search(_WORD + r"(?: [A-Z][\w'-]+)? (?:&|and|\+) " + re.escape(a) + r"\b", txt + '\n' + (title or '')))
+    for i, s in enumerate(re.split(r'\s*[|(:\u2013\u2014)\[\]]\s*|\s-\s|,\s', (title or '').strip())):   # 1) "Rosy Hardy Gardening" + info@rosyhardygardening.com
+        m = re.match(_TITLED + r"(" + _WORD + r") (" + _WORD + r")(?=\s|$|')", s.strip())
+        if not m or not real_name(m.group(1), sq(loc) == sq(m.group(1)) and sq(m.group(1) + m.group(2)) in where) or ordinary(m.group(2)) or many(m.group(1)): continue
+        if sq(m.group(1) + m.group(2)) in where or sq(m.group(2) + m.group(1)) in where or i == 0 and len(s.split()) == 2 + (s.split()[0] != m.group(1)): return m.group(1), 'channel name'
+        if re.search(re.escape(m.group(1) + ' ' + m.group(2)), txt): return m.group(1), 'channel name and About'
+    m = re.match(r"(" + _WORD + r")['\u2019]s\b", title or '')   # "Kat's Creations"
+    if m and real_name(m.group(1)) and len(m.group(1)) > 2 and re.search(r"\bI(?:'m| am| [a-z]+)\b|\bmy\b", txt) and not many(m.group(1)) and (sq(m.group(1)) in where): return m.group(1), 'channel name'
+    got = {}
+    for m in re.finditer(r"(?<!-)\b(?:[Ff]ounded|[Hh]osted|[Cc]reated|[Rr]un|[Ll]ed|[Tt]aught|[Oo]wned) by " + _TITLED + r"(?:" + _ROLE + r",? )?(" + _WORD + r")\b(?: " + _WORD + r")?|\b(?:[Yy]our|[Tt]he|[Oo]ur) (?:" + _ROLE + r"(?: (?:and|&) )?)+,? " + _TITLED + r"(" + _WORD + r")\b|(?<!-)\b(?:[Oo]wner|[Ff]ounder|[Hh]ost)(?:,|:| is)? " + _TITLED + r"(" + _WORD + r") " + _WORD + r"|\b(" + _WORD + r")(?: " + _WORD + r"){1,2},? (?:is )?(?:the |an? )?(?:[Ff]ounder|[Oo]wner|[Hh]ost)\b", txt):
+        w = next(x for x in m.groups() if x)
+        if real_name(w): got[w] = got.get(w, 0) + 1
+    if len(got) == 1 and not many(next(iter(got))): return next(iter(got)), 'their About names the owner'
+    if page:   # 3) their own website
+        P = re.sub(r'\s+', ' ', page.replace('\u2019', "'")); got = {}
+        for m in re.finditer(r"(?:\b(?:[Hh]i|[Hh]ey|[Hh]ello|HI|HEY|HELLO|[Ww]elcome)(?: there| everyone| friends?| y'all)?\W{1,4}(?:I'm|I am|[Mm]y name is|I'M|my name's|it's) |\b[Mm]y name is |\b[Mm]eet (?:your (?:\w+ )?" + _ROLE + r",? |the (?:owner|founder),? )?|\b(?:[Ff]ounded|[Oo]wned|[Cc]reated) by |(?<!-)\b(?:[Oo]wner|[Ff]ounder)(?: (?:and|&) \w+)?(?:,|:| is)? )" + _TITLED + r"(" + _WORD + r"|[A-Z]{3,12})\b", P):
+            w = m.group(1); w = w.capitalize() if w.isupper() else w
+            hi = re.match(r'(?i)(hi|hey|hello|welcome)', m.group(0))
+            nx = re.match(r" ([\w'-]+)", P[m.end():m.end() + 30])
+            if nx and re.search(r'(?i)\b' + re.escape(w + ' ' + nx.group(1)) + r'\b', title or '') and not hi: continue   # "Founder, Liberty Evaluations" is the company
+            if re.match(r'(?i)my name is', m.group(0)) and sq(w) not in where and w.lower() not in plain(title).split(): continue   # "My name is Sylvie, I live in Florida": a student
+            if re.fullmatch(r'(?i)meet (?:dr\.? |coach |chef )?\S+', m.group(0)) and w.lower() not in plain(title).split() and sq(w) not in where and not re.search(r'(?i)\b(founder|owner|instructor|your (coach|teacher|guide))\b', P[m.end():m.end() + 120]) and len(re.findall(r'(?i)\bmeet ' + re.escape(w) + r'\b', P)) < 2: continue   # "Meet Michelle": a customer's story
+            if re.fullmatch(r'(?:Owner|Founder) \S+', m.group(0)) and not re.search(r"(?i)(?:\bour|\bthe|'s) $", P[max(0, m.start() - 5):m.start()]): continue   # "Cynthia, Owner" and then "Courtney is our youngest": a team page
+            if not hi and re.match(r" (?:" + _WORD + r" )?(?:&|and) " + _WORD, P[m.end():m.end() + 40]): continue   # "Founded by Heidi and Rod"
+            if w in ('Irish', 'Scottish', 'French', 'Spanish', 'German', 'Italian', 'Asian'): continue
+            if not hi and len(re.findall(r'\b' + re.escape(w) + r'\b', P, re.I)) < 3 and sq(w) not in where: continue   # "My name is Tom and this course changed my life": a customer
+            if real_name(w, True) and not re.match(r" (?:&|and) " + _WORD, P[m.end():m.end() + 30]): got[w] = got.get(w, 0) + (2 if hi else 1)
+        T = [w for w in re.findall(r"[A-Z][a-z]{2,}", title or '') if real_name(w) and w not in ('Doctor', 'Nurse', 'Coach')]
+        if T: got = {w: n for w, n in got.items() if any(w.lower().startswith(x.lower()[:3]) or x.lower() == w.lower() for x in T)}   # "DrDaveBilliards" and a Tom on the website: that's somebody else
+        b = sorted(got.items(), key=lambda x: -x[1])
+        if b and (len(b) == 1 or b[0][1] >= 2 * b[1][1] + 1 and sq(b[0][0]) in where): return b[0][0], 'their website: "' + b[0][0] + '"'
+    return '', ''
+def guess_name(title, desc='', email='', vdesc='', site=''):
+    r = _guess_name(title, desc, email, vdesc)
+    if r[1] >= 3: return r
+    if re.search(r'(?i)\b(congregation|church|ministr\w+|synagogue|temple|hospital|university|institute|foundation|museum)\b', title or ''): return r   # "Beth Ariel Messianic Congregation" is not Beth
+    n, src = clear_name(title, desc, email, site)
+    if not n: n, src = person_name(title, desc, email, site)
+    return (n, 3, src) if n else r
+def _guess_name(title, desc='', email='', vdesc=''):
     """best-effort owner first name without AI. returns (name, confidence 0-3, source)"""
     STOP = {'the','coach','golf','your','my','our','this','here','welcome','hi','hey','so','just','a','an','channel','official','tv','pro','pga','dr','mr','mrs','ms',
             'simple','world','class','academy','school','lessons','music','guitar','piano','tennis','studio','team','garden','gardening','fitness','home','best','real',
@@ -424,11 +585,11 @@ OWNER_WORDS = re.compile(r"(?i)\b(owner|founder|ceo|instructor|teacher|coach|pro
 SOCIAL = re.compile(r"(?i)(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|twitter\.com|(?<![\w-])x\.com|facebook\.com|(?<![\w-])fb\.com|linktr\.ee|discord\.gg|twitch\.tv|patreon\.com|amzn\.to|amazon\.)")
 URL_RE = re.compile(r"https?://[^\s)>\]]+")
 
-PLATFORM_EMAIL = re.compile(r"(?i)@(?:[\w-]+\.)*(patreon|skool|streamlabs|theguardian|nytimes|domain|example|email|youtube|google|apple|amazon|kajabi|teachable|gumroad|stan|linktree|beacons|substack|squarespace|wix|shopify|paypal|stripe|discord|twitch|tiktok|instagram|facebook|twitter|x|spotify|epidemicsound|artlist|nordvpn|skillshare|audible|bbc|cnn)\.(?:com|co|org|net|gg|io|store|tv|me|live)\b")
+PLATFORM_EMAIL = re.compile(r"(?i)@(?:[\w-]+\.)*(patreon|skool|streamlabs|theguardian|nytimes|domain|example|email|youtube|google|apple|amazon|kajabi|teachable|skillest|gumroad|stan|linktree|beacons|substack|squarespace|wix|shopify|paypal|stripe|discord|twitch|tiktok|instagram|facebook|twitter|x|spotify|epidemicsound|artlist|nordvpn|skillshare|audible|bbc|cnn)\.(?:com|co|org|net|gg|io|store|tv|me|live)\b")
 WEB_JUNK_EMAIL = re.compile(r"(?i)@(?:[\w-]+\.)*(w3|schema|creativecommons|wordpress|wixpress|sentry|sentry-next|godaddy|cloudflare|gstatic|jquery|github|mozilla|"
                             r"mailchimp|sendgrid|hubspot|zendesk|intercom|automattic|gravatar|jsdelivr|unpkg|fontawesome|adobe|microsoft|w3schools|cookiebot|onetrust)\.(?:com|org|net|io|co)$"
                             r"|^(privacy|legal|abuse|dmca|copyright|webmaster|postmaster|hostmaster|security|gdpr|unsubscribe|bounce|mailer-daemon|no-?reply|donotreply|giving|public-[\w-]+)@")
-PLACEHOLDER = re.compile(r"(?i)^(you|your|name|yourname|email|user|username|someone|test|sample|first\.?last|john\.?doe|abc|xyz)@")
+PLACEHOLDER = re.compile(r"(?i)^john@doe\.com$|^(you|your|name|yourname|email|user|username|someone|test|sample|first\.?last|john\.?doe|abc|xyz)@")
 def clean_email(e):
     """strip junk; reject platform/sponsor/placeholder addresses that aren't the creator's"""
     e = re.sub(r'(?i)^(u003e|u003c|>|<|mailto:)+', '', str(e or '').strip()).strip('.,;:)(<>"\'')
@@ -591,22 +752,276 @@ ORG_RE = re.compile(r"(?i)(&\s*company|\bcompany\b|\buniversity\b|\bcollege\b|\b
 CARS_RX = re.compile(r"(?i)\b(cars?|car (reviews?|builds?|restoration|detailing|meets?|shows?|vlogs?)|automotive|auto ?detailing|motorcycles?|motorbikes?|moto ?vlogs?|"
                      r"supercars?|hypercars?|jdm|drift(ing)?|mechanics?|dirt ?bikes?|sport ?bikes?|harley|ducati|porsche|ferrari|lamborghini|mustang|corvette|"
                      r"horsepower|dyno|engine swap|project car|car guy|petrolhead|motorsports?|nascar|formula ?1|f1|rally|track day)\b")
+# religion: words that settle it on their own, and words that also mean something else ("Faith" is a name, "al pastor" a taco), which need a second one next to them
+RELIGION_WHY = 'religion (you skip these)'
+_REL_NAME = re.compile(r"(?i)(?:^\W*|\b(?:i'?m|i am|this is|my name is|name'?s|with|by|meet|it'?s|hi|hey|and|&)\s+)(?:faith|christian|christians|christi|trinity)\b(?!\s+(?-i:[a-z]+[^\Ws]\b))(?!\s*(?:$|[|:&-]|and\b|in\b|over\b|for\b|is\b|based|living|life|faith|church|music|worship|women|woman|men|man|mom|teach\w*|apolog\w*|doctrine|history|movies?|films?|books?|bible|talk|walk|youth|family|marriage|parent\w*|dating|reacts?|testimon\w*|podcast|ministr\w*|songs?|perspective|girl|guy|couple|homemak\w*|homeschool\w*|creators?|authors?|artists?))")
+_REL_NOT = re.compile(r"(?i)\b(?:(?:al|tacos?(?: de)?) pastor|(?:in )?(?:good|bad|blind) faith|leaps? of faith|faith in humanity|lost faith|faith no more|mirror'?s edge faith|god of war|god of \w+|(?:greek|norse|roman|egyptian|hindu|aztec|sun|sea|war|thunder|moon) gods?|god[- ](?:tier|mode|roll|like|complex)|"
+                      r"oh my god|(?:the )?god ?father|lamb of god|lords? of (?:the )?\w+|lord[- ]alge|christian (?:bale|slater|mccaffrey|pulisic|eriksen|dior|louboutin|grey|horner|guzman|wolff?|siriano)|islam makhachev|charlotte church|gods? (?:eater|slayer)|thank god|god (?:loves?|bless(?:es)?) (?:you|u|y'?all)|god damn|for (?:the love of god|christ'?s? sake|god'?s? sake)|spiritual (?:successor|sequel)|church (?:street|road|hill|farm)|"
+                      r"(?:the|your|a|an|my) (?:\w+ ){0,2}(?:\w+er'?s|\w+ing|style|fitness|recipe|diy|garden|craft) bible|series bible|bible of (?!god)\w+|abandoned (?:\w+ )?church(?:es)?|church (?:conversion|renovation|restoration|house))\b")
+_REL_STRONG = re.compile(r"(?i)\b(?:religio\w*|christian\w*|church|bible|biblical\w*|jesus|yeshua|god'?s (?:word|love|plan|grace|will|kingdom|people|promises?)|word of god|kingdom of god|holy (?:spirit|ghost|bible)|"
+                         r"sermons?|prayers?|islam\w*|muslims?|qur'?an|allah|hadith|hindu\w*|bhagavad|buddhis\w*|atheis\w*|apologetics|theolog\w*|catholic\w*|protestant\w*|evangelical\w*|baptist|pentecostal|mormons?|latter[- ]day saints?|"
+                         r"jehovah\w*|scriptures?|ministries|devotionals?|discipleship|jesus christ|christ[- ](?:centered|like|follower)|faith[- ]based|faith (?:in|and|&) (?:god|christ|jesus|scripture|family)|"
+                         r"walk(?:ing)? (?:in|by) faith|gospel of (?:jesus|matthew|mark|luke|john|christ)|praise (?:and|&) worship|worship (?:songs?|music|leader|team|service)|torah|judaism|shabbat|synagogue)\b")
+_REL_WEAK = re.compile(r"(?i)\b(faith|gospel|pastors?|churches|rabbis?|preach(?:er|ers|ing)|worship\w*|christ|god|lord|spiritual\w*|pray(?:ing|s)?|ministry|preach|salvation|psalms?|proverbs|testimony|holy|blessings?|prophe(?:t|cy|tic|cies)|believers?|repent\w*|saints?|disciples?|mosque|rapture|end times)\b")
+_REL_GOD = re.compile(r"(?i)\bgod(?: \w+)? (?:says?|said|told|tells?|telling|wants?|sees|knows|gives|allows?|promis\w+|reveal\w*|speaks?|sends?|loves?|leads|removes?|removing|teach\w*)\b|\b(?:trust(?:ing)?|loves?|asked|thank(?:ing|s)?|hear(?:ing)?|serv(?:e|ing)|seek(?:ing)?|man of|woman of|word from|message from) (?:in )?god\b|\bgod[- ]fearing\b")
+_REL_LABEL = re.compile(r"(?i)relig|\bfaith\b|christian|\bbibl|church|theolog|islam|muslim|quran|gospel|worship|catholic|judaism|jewish|hindu|buddhis|atheis|apologetic|sermon|ministry|scripture|prayer")
+class _Religion:
+    """looks like a compiled pattern, so every place that goes through AVOID_TOPICS can use it"""
+    pattern = 'religion'
+    @staticmethod
+    def clean(t): return _REL_NAME.sub(' ', _REL_NOT.sub(' ', (t or '').replace('\u2019', "'")))
+    def weak(self, t): t = self.clean(t); return {re.sub(r's$', '', w.lower()) for w in _REL_WEAK.findall(t)} | ({'god speaks'} if _REL_GOD.search(t) else set())
+    def search(self, t):
+        t = self.clean(t); m = _REL_STRONG.search(t)
+        if m: return m
+        return _REL_WEAK.search(t) if len(self.weak(t) - {'god'}) >= 2 else None
+    def channel(self, title, about, videos, niche='', by_ai=False):
+        """is the whole channel about religion? Names and one-off words don't count; several signs together do"""
+        if by_ai: return bool(_REL_LABEL.search(niche or ''))   # Claude read their videos: a fitness coach with "faith" in the about text stays
+        about = (about or '')[:400]; vt = [v for v in videos or [] if v]
+        if self.search(title) or self.search(about): return True
+        core = {'faith', 'gospel', 'pastor', 'worship', 'christ', 'god speaks', 'ministry', 'pray', 'praying'}
+        w = self.weak((title or '') + ' . ' + about)
+        if len(w) >= 2 and w & core: return True
+        hard = sum(1 for v in vt if self.search(v)); soft = sum(1 for v in vt if self.weak(v) & core or self.search(v))
+        return hard >= max(3, len(vt) * 0.35) or (soft >= max(3, len(vt) * 0.35) and (hard >= 1 or bool(w & core) or (soft >= len(vt) * 0.5 and not re.search(r'(?i)myth|greek|norse|zeus|kratos|pantheon|lore\b', ' '.join([title or '', about] + vt))))) or bool(w & core and hard >= 2)
+RELIGION = _Religion()
+# Dec 26 (Ritch): money coaching, business coaching and investing are welcome again. What stays out is the get-rich kind
+MMO_WHY = 'make money online / side hustles (you skip these)'; TECH_WHY = 'real estate, law, crypto or day trading (you skip these)'
+OLD_MONEY_WHY = ('money / business coaching (you skip these)', 'investing / business talk (you skip these)')
+class _MakeMoney:
+    """looks like a compiled pattern, like RELIGION. "Passive income" once in an investor's about text is not a get-rich channel; "make money online" is"""
+    HARD = re.compile(r"(?i)\b(make (?:\w+ )?money (?:online|from home|on autopilot|with ai|while you sleep)|making money online|earn money online|online income|clickfunnels|amazon fba|dropship\w*|affiliate market\w*|smma|get rich quick)\b")
+    SOFT = re.compile(r"(?i)\b(passive income|side[- ]?hustl\w*|money[- ]making)\b")
+    pattern = 'make money online'
+    def search(self, t): t = t or ''; return self.HARD.search(t) or self.SOFT.search(t)
+    def channel(self, title, about, videos):
+        about = (about or '')[:400]; vt = [v for v in videos or [] if v]
+        return bool(self.search(title) or self.HARD.search(about) or len({m.group(0).lower() for m in self.SOFT.finditer(about)}) >= 2 or sum(1 for v in vt if self.search(v)) >= max(3, len(vt) * 0.35))
+MMO = _MakeMoney()
+SKIP_LABEL = re.compile(r"(?i)real estate|house flipping|\blaw\b|legal|lawyer|crypto|bitcoin|forex|day trading|^trading$|options trading|affiliate market|dropship|make money|making money|side hustle|passive income|accounting")
+
+# ---- the "Business owners" button on the Leads page ----
+# The search a lead came from says nothing (12,000 gaming channels were found by "business" searches). Their category and what they say about themselves does.
+# channels people watch for fun, news, collecting... and the kinds Ritch skips: never "a business owner", whatever their about text says
+_OWN_NOT = re.compile(r"(?i)gam(?:e|es|er|ing)\b|esports|roblox|minecraft|pok[eé]mon|nintendo|rpgs?\b|vtub|streaming|speedrun|simulator|simulation|\bsims?\b|film(?!making)|movies?|\btv\b|televis|cinema|anime|manga|cartoon|comics?\b|star wars|star trek|disney|"
+    r"vlog|lifestyle|slow living|entertain|celebrit|pop culture|nostalgia|royal|reality|drama\b|gossip|comed|prank|skit|commentary|reaction|reacting|storytime|stories|storytelling|fiction|horror|paranormal|haunt|ghost|cryptid|crime|myster|murder|police|"
+    r"mytholog|folklore|conspirac|documentar|video essay|history|archaeolog|dinosaur|geograph|weather|disaster|news|politic|geopolit|government|society|culture|podcast|interview|review|unbox|haul|deals|coupon|asmr|ambient|mukbang|challenge|trivia|quiz|riddle|"
+    r"sports?$|sports? (?:cards|betting|game)|^sport|football|soccer(?! coach)|basketball|baseball|hockey|rugby|cricket$|wrestling|esport|nfl|nba|racing|motorsport|formula|collect|trading cards?|\bcards?\b(?! making)|\btcg\b|toys?\b|dolls?\b|lego|figures|gunpla|diecast|model (?:kit|train|rail|build)|scale model|railway|railroad|trains?\b|theme park|amusement|roller coaster|cruise|"
+    r"(?:amateur|ham) radio|tarot|astrolog|horoscop|psychic|spiritualit|divination|gambl|casino|slot|poker|lottery|k-?pop|music (?:react|video)|hip hop|pop music|animal(?:s|ed)?(?: &| rescue|$)|wildlife|nature|space$|astronom|knowledge|hobby|"
+    r"real estate|property|house flip|\blaw\b|legal|lawyer|crypto|bitcoin|forex|day trading|^trading|options trading|affiliate|dropship|make money|side hustle|passive income|online income|remote jobs|gig work|relig|faith|christian|bible|church|\bcars?\b|vehicle|automotive|motorcycl|motocross|trucks?\b|truck|kids|parenting|family|\brvs?\b|military|guns?\b|firearm|adult content|cannabis|tax\b|accounting")
+_OWN_SELL = re.compile(r"(?i)\b(?:(?:i|we) (?:help|coach|train|teach|mentor|work with) (?:\w+[ ,&-]+){0,5}?(?:people|women|men|clients?|business(?:es)?|owners?|entrepreneurs?|founders?|professionals?|students?|beginners?|adults?|families|homeowners?|individuals|creators?|coaches|artists|freelancers|leaders|teams|companies|athletes|runners|golfers|players|dogs?)\b|"
+    r"my (?:own )?(?:\w+ )?(?:business|company|studio|clinic|practice|shop|store|academy|school|salon|bakery|restaurant|caf[eé]|gym|agency|firm|brand|nursery|workshop|online course|courses?|program(?:me)?|coaching|services?|clients?|patients?|students)\b|"
+    r"our (?:\w+ )?(?:business|company|studio|clinic|practice|shop|store|academy|school|salon|bakery|restaurant|caf[eé]|gym|agency|firm|nursery|courses?|program(?:me)?s?|coaching|services|clients|customers|patients|students|products|showroom)\b|"
+    r"(?:co-?)?founder|co-?owner|owner (?:of|and|&|at)|business owner|(?:i|we) (?:own|run|founded|opened|started) (?:a|an|my|our|the) (?:\w+ ){0,3}(?:business|company|studio|clinic|practice|shop|store|academy|school|salon|bakery|restaurant|gym|agency|firm|farm|brand)|\bceo\b|"
+    r"(?:life|business|health|fitness|money|financial|career|vocal|voice|singing|speaking|writing|executive|leadership|mindset|nutrition|running|golf|tennis|swim|strength|performance|online|certified|sleep|adhd|productivity|marketing|sales|relationship|chess|dance|book|creative|confidence|public speaking|communication|english|weight loss) coach(?:ing)?|"
+    r"(?:1|one)[ :-]*(?:on|to|:)[ :-]*(?:1|one)|private (?:lessons?|coaching|sessions?|tuition)|online (?:lessons?|courses?|classes|coaching|academy|school|training|program(?:me)?s?|workshops?|store|shop)|book (?:a|an|your|in) (?:free |discovery |strategy )*(?:call|lesson|session|consult\w*|appointment|class)|free (?:consult\w*|discovery call|quote|estimate|training|masterclass|webinar)|work with (?:me|us)\b|"
+    r"masterclass|consult(?:ant|ancy|ing|ation)s?|enrol(?:l|ling|lment)?\b|personal trainer|physical therapist|physiotherapist|chiropract\w+|dietiti?an|nutritionist|psychotherapist|licensed (?:\w+ ){0,3}(?:therapist|counsel\w+|psychologist|contractor|electrician|plumber|esthetician|professional)|board[- ]certified|osteopath|dentist|dermatologist|"
+    r"certified (?:\w+ ){0,3}(?:trainer|instructor|coach|teacher|planner|advis[eo]r|nutrition\w*)|(?:yoga|pilates|fitness|golf|dance|piano|guitar|violin|music|art|drum|bass|vocal|singing|ski|swim|language|spanish|english|french|german|italian|japanese) (?:teacher|instructor|tutor)|dog trainer|financial (?:advis[eo]r|planner|educator)|wealth (?:manager|advis[eo]r)|portfolio manager|"
+    r"contractors?|remodeling company|landscap(?:er|ing) (?:company|business)|we (?:build|install|design|sell|offer|provide|manufacture|specialize)|family[- ](?:owned|run)|small business)\b")
+# a job someone had, or who the videos are for, is not a business of their own
+_OWN_NO = re.compile(r"(?i)\b(?:my (?:youtube |other |second |main )?(?:channel|patreon)s?|former|ex|retired|quit my|left my|used to (?:be|own|run)|business (?:inquir\w*|enquir\w*|email|contact|only|related)|for (?:all )?business)\b(?: (?:\w+ ){0,3}?(?:founder|ceo|owner|coach|consultant|teacher|trainer))?")
+_OWN_YOU = re.compile(r"(?i)\b(?:i|we) (?:help|coach|train|teach|mentor) (?:\w+[ ,&-]+){0,5}?you\b")   # "I help you buy a laptop" is a reviewer, unless they also sell something
+_OWN_OUT = re.compile(r"(?i)\b(?:day trad\w*|forex|options? trad\w*|futures trad\w*|prop firm|law firm|attorney|realtor|real estate (?:agent|broker|investor))\b")
+_OWN_MEMO = {}
+def is_owner(l):
+    """does this lead run a business (coach, teacher, expert, trade, shop, company)? Entertainment, news, hobby collecting and the kinds Ritch skips are not"""
+    k = (l.get('niche'), l.get('title'), l.get('about'), l.get('reasons')); c = l.get('channel_id'); m = _OWN_MEMO.get(c)
+    if m and m[0] == k: return m[1]
+    v = _is_owner(*k); _OWN_MEMO[c] = (k, v); return v
+def _is_owner(niche, title, about, reasons):
+    if _OWN_NOT.search(niche or '') or (niche or '') in SKIP_NICHES: return False
+    text = (title or '') + ' . ' + _OWN_NO.sub(' ', (about or '')[:900])
+    if _OWN_OUT.search(text) or MMO.HARD.search(text): return False
+    if _OWN_SELL.search(text): return True
+    r = ' | '.join(str(x) for x in reasons or [])
+    if SELLS in r or 'own website' in r:
+        if _OWN_YOU.search(text): return True
+    return bool(re.search(r"money signals: [^|]*\b(?:Coaching|Consulting|Course|Workshop)", r)) and ('own website' in r or 'runs a business' in r)
+
+# ---- the business score (Ritch, Dec 26: "anyone who has a business, who has the money to pay me", "the scores better be actually accurate", "they better be great") ----
+# Great = proof, in their own words, that they sell something of their own + a person who films long videos + no team or editing done elsewhere + an email. Few subscribers don't count against them: the business pays, not the views.
+_OFFER = [   # (what they sell, how sure, the words that prove it)
+ ('coaching or lessons', 3, r"(?:book|schedule|apply for|sign up for|request|get|claim|grab) (?:a |an |your |my |in )?(?:free |private |paid |complimentary |discovery |strategy |clarity |intro\w* |initial |15[- ]min\w* |30[- ]min\w* |1[ :-]*(?:on|to|:)[ :-]*1 |one[- ]on[- ]one |coaching |virtual |online |personal )*(?:call|consult\w*|lesson|session|appointment|assessment|coaching)\b"),
+ ('coaching or lessons', 3, r"\b(?:(?:my|our|offer(?:ing)?|provide|private|personal|online|virtual|live) (?:[\w&'-]+ ){0,3}|1[ :-]*(?:on|to|:)[ :-]*1 (?:\w+ )?|one[- ](?:on|to)[- ]one (?:\w+ )?)(?:coaching|mentoring|mentorship|consult(?:ing|ations?|ancy)|tutoring|lessons|tuition)\b"),
+ ('coaching or lessons', 3, r"\b(?:coaching|consult(?:ing|ations?)|private lessons|online lessons|mentorship) (?:with me|program\w*|packages?|sessions?|services?|inquir\w*|available)\b|\b(?:coaching|consult(?:ing|ations?)|lessons|mentorship)[^\n]{0,25}https?://"),
+ ('coaching or lessons', 3, r"\bwork (?:with (?:me|us) )?(?:1[ :-]*(?:on|to|:)[ :-]*1|one[- ]on[- ]one|privately|personally|directly)\b|\bwork with (?:me|us)(?: here)?\W{0,6}https?://|calendly\.com/\S+|tidycal\.com/\S+|acuityscheduling\.com\S*"),
+ ('a course or program', 3, r"\b(?:my|our) (?:[\w&'-]+ ){0,4}(?:courses?|masterclass(?:es)?|academy|bootcamp|coaching program\w*|training program\w*|membership site|online school|workshops)\b"),
+ ('a course or program', 3, r"\b(?:courses?|masterclass|academy|bootcamp|workshops?|program(?:me)?|training)\b[^\n.!?]{0,30}(?:https?://|www\.)|\b(?:enrol|enroll|enrol?lment) (?:in|now|today|is open|here|for)\b|\bonline (?:courses|classes|academy|school)\b"),
+ ('a course or program', 3, r"\S*(?:kajabi\.com|teachable\.com|thinkific\.com|podia\.com|skool\.com|mykajabi|udemy\.com/course|systeme\.io)\S*"),
+ ('their own products', 3, r"\b(?:my|our) (?:[\w&'-]+ ){0,2}(?:shop|store|products?|product line|book|books|patterns|e-?books?|planners?|templates|app|supplements?|brand|collection|kits?)\b[^\n.!?]{0,40}(?:https?://|www\.|available|on sale|for sale|restock\w*)|\bshop (?:my|our) \w+"),
+ ('their own products', 3, r"\S*(?:myshopify\.com|etsy\.com/(?:shop|listing|uk/shop)|\.etsy\.com|gumroad\.com|stan\.store|payhip\.com|ravelry\.com/(?:designers|stores))\S*"),
+ ('their own products', 2, r"\bwe (?:sell|ship|manufacture|handcraft|make and sell)\b|\b(?:visit|browse) (?:my|our) (?:[\w&'-]+ ){0,2}(?:shop|store|website|showroom)\b"),
+ ('a service or clinic', 3, r"\b(?:my|our) (?:[\w&'-]+ ){0,3}(?:clinic|private practice|practice|salon|gym|agency|firm|bakery|restaurant|caf[eé]|nursery|showroom|clients|patients|customers)\b|\bour (?:[\w&'-]+ ){0,2}studio\b"),
+ ('a service or clinic', 3, r"\b(?:free|request an?|get an?) (?:quote|estimate)s?\b|\b(?:i|we) (?:run|own|opened) (?:a|an|my|our) (?:[\w&'-]+ ){0,3}(?:business|company|clinic|practice|studio|salon|gym|agency|firm|bakery|restaurant|caf[eé]|nursery|shop|store)\b"),
+ ('a business of their own', 3, r"\b(?-i:(?:[Oo]wner|OWNER|[Ff]ounder|FOUNDER|CEO|[Cc]o-?[Oo]wner|[Cc]o-?[Ff]ounder)(?: ?(?:&|and|/) ?(?:CEO|[Oo]wner|[Ff]ounder|[Cc]reator|[Hh]ead \w+))? (?:of|at|@) ?(?:the |The )?[@A-Z][\w&'.]+)"),
+ ('a business of their own', 2, r"\b(?:my|our) (?:[\w&'-]+ ){0,2}(?:company|business)\b|\bwe (?:specialize in|install|serve|treat) (?!vlog|video)|\b(?:owner|co-?owner|founder|co-?founder|ceo) (?:of|at|and)\b(?! this| the channel)|\bbusiness owner\b"),
+]
+_OFFER = [(w, n, re.compile('(?i)' + rx)) for w, n, rx in _OFFER]
+_OFF_W = [('call', 'consult', 'lesson', 'session', 'appointment', 'assessment', 'coaching'), ('coaching', 'mentor', 'consult', 'tutoring', 'lessons', 'tuition'), ('coaching', 'consult', 'lessons', 'mentorship'), ('work ', 'hire me', 'calendly', 'tidycal', 'acuity'),
+          ('course', 'masterclass', 'academy', 'bootcamp', 'program', 'membership site', 'online school', 'workshops'), ('http', 'www.', 'enrol', 'online c', 'online a', 'online s'), ('kajabi', 'teachable', 'thinkific', 'podia', 'skool', 'udemy', 'systeme'),
+          ('my ', 'our '), ('myshopify', 'etsy', 'gumroad', 'stan.store', 'payhip', 'ravelry'), ('we ', 'visit', 'browse'), ('my ', 'our '), ('quote', 'estimate', ' run ', ' own ', 'opened'), ('owner', 'founder', 'ceo'), ('company', 'business', 'we ', 'owner', 'founder', 'ceo')]   # none of these words = no need to look closer (6 times faster)
+assert len(_OFF_W) == len(_OFFER)
+_OFFER_NO = re.compile(r"(?i)\b(?:my (?:youtube |other |second |main |gaming )?channel|patreon|business (?:inquir\w*|enquir\w*|email|contact|only)|merch\w*|t-?shirts?|hoodies?|affiliate|discount|% ?off|shopltk\S*|ltk|liketoknow|shopmy|storefront|(?:my|our) picks|shop (?:my|our) (?:look|home|outfit|fave\w*|favou?rites)|(?:use|with) (?:my |the )?code|coupon|promo|amazon\.\w+|amzn\.to|imp\.i\d*\w*|\w+\.(?:sjv|pxf|evyy|7eer|ojrq)\.\w+|sponsor\w*|skillshare|brilliant\.org|squarespace|audible|"
+                       r"former(?:ly)?|creator-spring|teespring|redbubble|spreadshirt|teepublic|spri\.ng|fourthwall|bonfire\.com|ex-|retired|used to|quit my|left my|i (?:took|bought|attended|joined)|my favou?rite|wish ?list|wishlist|my (?:camera|desk|setup|kit) )\b")
+_HOBBY = re.compile(r"(?i)\b(?:my hobby|as a hobby|just for fun|for fun|i am not a professional|just a (?:simple )?(?:guy|girl|dude|mom|mum|dad)|sharing my journey|my (?:life|journey) (?:as|in)|come along|follow along|day in my life|vlogs?)\b")
+def offers(l):
+    """what this lead sells of their own, with the words that prove it: [(what, sure 1-3, proof)], surest first. Affiliate links, merch, Patreon and other people's courses don't count"""
+    out = {}
+    for text, vid in ((l.get('about') or '', 0), (l.get('video_snips') or '', 1)):
+        low = text.lower()
+        for (what, sure, rx), ws in zip(_OFFER, _OFF_W):
+            if not any(x in low for x in ws): continue
+            off = 1 if vid and what in ('their own products', 'a business of their own', 'a service or clinic') else 0   # links under a video are often other people's shops; a course or coaching offer there is theirs
+            if out.get(what, (0,))[0] >= sure - off: continue
+            for m in rx.finditer(text):
+                a, b = m.start(), m.end(); line0 = text.rfind('\n', 0, a) + 1; line1 = text.find('\n', b); line1 = len(text) if line1 < 0 else line1
+                near = text[max(line0, a - 45):min(line1, b + 45)]
+                if _OFFER_NO.search(near): continue
+                if what == 'a business of their own' and (l.get('title') or '').strip() and re.sub(r'\W', '', l['title']).lower()[:12] in re.sub(r'\W', '', text[a:b + 40]).lower(): continue   # "owner of <this channel>" proves nothing
+                q0 = max(line0, a - 25); q1 = min(line1, b + 45); q = text[q0:q1]
+                if q0 > line0: q = q.split(' ', 1)[-1]
+                if q1 < line1 and ' ' in q: q = q.rsplit(' ', 1)[0]
+                out[what] = (sure - off, re.sub(r'https?://(?:www\.)?|\s+', lambda z: '' if z.group(0).strip() else ' ', q).strip(' -|:>→👉•*"\u201c\u201d')[:110]); break
+    return sorted(((w, n, q) for w, (n, q) in out.items()), key=lambda x: -x[1])
+_FREEMAIL = re.compile(r"(?i)@(?:gmail|googlemail|yahoo|ymail|hotmail|outlook|live|msn|icloud|me|mac|aol|proton(?:mail)?|pm|gmx|mail|zoho|btinternet|comcast|sbcglobal|verizon)\.")
+_TEAM_R = re.compile(r"already has a team|likely has a team")
+_DONE_R = re.compile(r"now outside your filters|very little talking")
+_GETRICH = re.compile(r"(?i)(?:sell(?:ing)?|make|making) (?:\w+ ){0,3}digital products?|on autopilot|faceless|without showing your face|side income|ai (?:business|agency) from|start(?:ing)? (?:their own|your own|an?) ai (?:business|agency)|prop firm|funded (?:trader|account)|profitable trader|trading strateg|ai money|money[- ]making|side ?hustle|\bkdp\b|\b(?:make|makes|making|made) \$?\d+k\b|\b(?:make|makes|made|making|earn|earns|earned|earning)\b[^.|\n]{0,24}\$ ?\d[\d,.]*k?\b[^.|\n]{0,8}(?:a|per|/|every) ?(?:month|day|week)")
+_BIZ_MEMO = {}
+_NEVER = re.compile(r"(?i)real estate|property|house flip|\blaw\b|legal|lawyer|crypto|bitcoin|forex|trading|affiliate|dropship|make money|side hustle|passive income|online income|relig|faith|christian|bible|church|\bcars?\b|vehicle|automotive|motor|truck|kids|parenting|family|military|guns?\b|firearm|politic|geopolit|government|podcast|interview|commentary|celebr|gossip|drama|tax\b|accounting|adult|cannabis|gambl|casino|gam(?:e|es|er|ing)\b|rpgs?\b|esport|speedrun|roblox|minecraft|paranormal|conspirac|ghost|cryptid|news|crime|murder|trivia|quiz|film|movie|\btv\b|reaction|reacting")
+def _sells_anyway(l):
+    """filed under vlogs, storytelling, sports...: still a business when their own about text sells coaching, a course or a service"""
+    n = l.get('niche') or ''
+    if not _OWN_NOT.search(n) or _NEVER.search(n) or n in SKIP_NICHES: return False
+    t = (l.get('title') or '') + ' . ' + (l.get('about') or '')
+    if _OWN_OUT.search(t) or MMO.HARD.search(t): return False
+    return any(s >= 3 and w != 'their own products' for w, s, q in offers({'about': l.get('about')}))
+def biz_fit(l):
+    """None = no business owner. Else {'score', 'tier', 'why': [plain words], 'proof': what they sell in their own words, 'no': [what keeps them from Great]}"""
+    k = tuple(l.get(x) for x in ('niche', 'title', 'about', 'reasons', 'website', 'email', 'median_views', 'subs', 'country', 'video_snips', 'latest_video', 'email_check')); c = l.get('channel_id'); m = _BIZ_MEMO.get(c)
+    if m and m[0] == k: return m[1]
+    v = _biz_fit(l) if l.get('mode') != 'manual' and (is_owner(l) or _sells_anyway(l)) else None; _BIZ_MEMO[c] = (k, v); return v
+def _biz_fit(l):
+    r = ' | '.join(str(x) for x in l.get('reasons') or []); F = offers(l); W, NO = [], []; about = l.get('about') or ''
+    # 1) proof of a paid offer: 45 points
+    top = F[0][1] if F else 0; s = {3: 34, 2: 22, 1: 12}.get(top, 0) + (6 if len([f for f in F if f[1] >= 2]) >= 2 else 0) + (5 if l.get('website') or 'own website' in r else 0); s = min(s, 45)
+    if F:
+        o = [f[0] for f in F if f[0] != 'a business of their own'][:2]; W.append(('sells ' if o[0] != 'a service or clinic' else 'has ') + ' and '.join(o) if o else 'runs a business of their own')
+    kinds = [f[0] for f in F if f[1] >= 3]
+    if not kinds: NO.append('no clear proof they sell something')
+    elif kinds == ['their own products'] and not ((l.get('median_views') or 0) >= 5000 and ('sponsors on' in r or 'own website' in r or l.get('website'))): NO.append('a small shop, little sign of money')
+    vt = l.get('video_titles') or []
+    if re.search(r'(?i)tarot|astrolog|psychic|horoscope|zodiac', (l.get('niche') or '') + ' ' + (l.get('title') or '') + ' ' + about[:300]): NO.append('tarot and star sign readings: long talks that hardly need editing')
+    if _GETRICH.search((l.get('title') or '') + ' ' + about + ' ' + ' '.join(str(t) for t in vt)): NO.append('teaches making money online')
+    if re.search(r'(?i)pantyhose|shoeplay|fetish|lingerie try', about): NO.append('sexual content')
+    if len(vt) >= 4 and sum('#' in str(t) for t in vt) > len(vt) / 2: NO.append('mostly Shorts lately')
+    if l.get('website') or 'own website' in r: W.append('own website')
+    # 2) money: 20
+    mny = 0; n = re.search(r'sponsors on (\d+)', r); mv = l.get('median_views') or 0
+    if re.search(r'credits an editor|pays an editor', r): mny += 8; W.append('already pays an editor')
+    if n: mny += 5; W.append(f'sponsors on {n.group(1)} recent videos')
+    elif 'has a sponsor' in r: mny += 3
+    em = (l.get('email') or '').strip()
+    if em and not _FREEMAIL.search(em): mny += 5
+    mny += 8 if mv >= 10000 else 6 if mv >= 3000 else 4 if mv >= 1000 else 2 if mv >= 300 else 0
+    if mv >= 1000: W.append(f'about {int(mv):,} views a video')
+    if str(l.get('country') or '').upper() in HIGH_PAY_COUNTRIES: mny += 4
+    s += min(mny, 20)
+    # 3) needs an editor: 20
+    nd = 6; m = re.search(r'([\d.]+) long videos/week', r); up = re.search(r'(\d+)\+? uploads in 60 days', r)
+    if 'no editor credited' in r: nd += 4
+    if m and 'ideal' in r: nd += 6; W.append(f'{m.group(1)} long videos a week')
+    elif up and int(up.group(1)) >= 2: nd += 3
+    if 'may be overwhelmed' in r or 'not in the latest' in r: nd += 4; W.append('their editor may have left' if 'not in the latest' in r else 'uploads slowing down')
+    if 'room to improve' in r: nd += 2
+    s += min(nd, 20)
+    # 4) can be reached: 15
+    if em and (l.get('email_check') or {}).get('ok') is not False: s += 15 if not re.match(r'(?i)(?:info|support|hello|contact|admin|office|sales|press|help|team)@', em) else 11
+    else: NO.append('no email found')
+    # what rules out Great, however many points
+    try: age = (_now().date() - datetime.fromisoformat(str((l.get('latest_video') or {}).get('published'))[:10]).date()).days
+    except Exception: age = 999
+    if age > 60: NO.append('no new video for two months'); s -= 8
+    if _TEAM_R.search(r): NO.append('already has a team'); s -= 12
+    if 'too much volume' in r: NO.append('posts too many long videos a week'); s -= 10
+    if 'usually lower budgets' in r: NO.append('usually lower budgets'); s -= 12
+    if _DONE_R.search(r): NO.append('outside your filters'); s = min(s, 30)
+    if not m and not (up and int(up.group(1)) >= 2): NO.append('rarely posts')
+    if mv < 200: NO.append('almost nobody watches yet'); s -= 6
+    if _HOBBY.search(about[:500]) and top < 3: NO.append('reads like a hobby'); s -= 8
+    s = max(0, min(100, round(s))); tier = 'HIGH' if s >= GREAT and not NO else 'MEDIUM' if s >= 42 else 'LOW'
+    if tier != 'HIGH': s = min(s, GREAT - 1)
+    return {'score': s, 'tier': tier, 'why': W, 'proof': F[0][2] if F else '', 'offers': [f[0] for f in F], 'no': NO}
+GREAT = 72
+_EARN = re.compile(r"(?i)(?:patreon\.com/\S+|sponsored by [^\n]+|thanks to [^\n]{1,40} for sponsoring|today'?s sponsor|ko-fi\.com/\S+|/join\b|(?:my|our|the) (?:merch|store|shop)\b[^\n]*https?://\S+|edited by[^\n]+|editor ?[:-][^\n]+)")
+def creator_fit(l):
+    """creator channels, as strict but with their own proof: Great needs something that shows the channel earns money. High views alone don't. Scored apart from the business owners"""
+    r = ' | '.join(str(x) for x in l.get('reasons') or []); ms = ' '.join(re.findall(r'money signals: ([^|]*)', r)); W, NO = [], []
+    n = re.search(r'sponsors on (\d+) recent', r)
+    if n: W.append(f'sponsors on {n.group(1)} recent videos')
+    elif 'has a sponsor' in r: W.append('has a sponsor')
+    if FANS in r or re.search(r'Patreon|Membership|Paid Subscription', ms): W.append('fans pay for a Patreon or membership')
+    if 'Merch/Shop' in ms: W.append('sells merch')
+    F = [f for f in offers(l) if f[1] >= 2]
+    if F: W.append('sells ' + F[0][0])
+    if re.search(r'credits an editor|pays an editor', r): W.append('already pays an editor')
+    m = _EARN.search((l.get('video_snips') or '') + '\n' + (l.get('about') or '')); q = F[0][2] if F else ''
+    if m and not q: q = re.sub(r'https?://(?:www\.)?|\s+', lambda z: '' if z.group(0).strip() else ' ', m.string[max(m.string.rfind('\n', 0, m.start()) + 1, m.start() - 40):m.end()]).strip(' -|:>→👉•*')[:110]
+    if not W: NO.append('no proof the channel earns money')
+    if not l.get('email'): NO.append('no email found')
+    s = int(l.get('score') or 0); tier = l.get('tier')
+    if tier == 'HIGH' and NO[:1] == ['no proof the channel earns money']: tier, s = 'MEDIUM', min(s, 61)   # a missing email doesn't make a channel worse, only unreachable: the list already puts those last
+    return {'score': s, 'tier': tier, 'why': W, 'proof': q, 'offers': [], 'no': NO}
+RATE_V = 2
+def _rate_key(l):
+    v = str((l.get('latest_video') or {}).get('published') or '')[:10]
+    try: old = (_now().date() - datetime.fromisoformat(v).date()).days > 60
+    except Exception: old = True
+    return zlib.crc32(repr((RATE_V, old, l.get('about'), l.get('video_snips'), l.get('reasons'), l.get('niche'), l.get('email'), l.get('website'), l.get('median_views'), (l.get('email_check') or {}).get('ok'), l.get('title'))).encode('utf-8', 'replace'))
+def rate(l, base=None):
+    """the final score of a lead -> what to save on it, or {} when nothing it depends on has changed. base = its fresh score from analyze(); saved leads keep theirs in 'base'"""
+    if l.get('mode') == 'manual': return {}
+    k = _rate_key(l)
+    if base is None and l.get('rated') == k: return {}
+    b = base or l.get('base') or [l.get('score') or 0, l.get('tier')]; x = dict(l, score=b[0], tier=b[1]); f = biz_fit(x)
+    if f and 'outside your filters' in ' '.join(str(r) for r in l.get('reasons') or []): f = None   # your own filters win: it stays where it was
+    kind = 'biz' if f else ''
+    if not f and base is None and b[1] != 'HIGH' and not l.get('fit'): return {}   # an ordinary creator lead keeps its score: nothing to write
+    f = f or creator_fit(x)
+    return {'rated': k, 'base': list(b), 'score': f['score'], 'tier': f['tier'], 'fit': {'k': kind, 'why': f['why'][:5], 'proof': f['proof'], 'no': f['no'][:3]}}
+def rate_all(nap=0.0, stop=lambda: False):
+    """every lead not worked on yet, by the current rules. The first time takes a minute in the background, after that only leads that changed"""
+    ids = [l['channel_id'] for l in leads_ro() if (l.get('status') or 'new') in ('new', 'skip')]; idx = _index(); n = 0
+    for i in range(0, len(ids), 400):
+        if stop(): break
+        U = {}
+        for c in ids[i:i + 400]:
+            l = idx.get(c)
+            if l:
+                u = rate(l)
+                if u: U[c] = u
+            if nap: time.sleep(nap)
+        if U:
+            def f(L, U=U):
+                for x in L:
+                    if x['channel_id'] in U and (x.get('status') or 'new') in ('new', 'skip'): x.update(U[x['channel_id']])
+            mutate(f, U); n += len(U)
+            idx = _index()
+    return n
 AVOID_TOPICS = [
     (CARS_RX, 'cars / motorcycles (you skip these)'),   # Ritsu, Dec 10
-    # Ritch's picks, Oct 31: no money/business coaching, no stock/investing talk, no podcasts, no military history, no family channels
-    (re.compile(r"(?i)\b(make money online|passive income|side hustles?|business coach(ing)?|scale your (business|agency)|high[- ]ticket|agency owners?|marketing agency|"
-                r"clickfunnels|amazon fba|copywriting|financial coach(ing)?|money coach(ing)?|money mindset|entrepreneurs?(hip)?|startup founders?|grow your business)\b"), 'money / business coaching (you skip these)'),
-    (re.compile(r"(?i)\b(stock market|stocks? to buy|stock (analysis|picks?)|value investing|dividend stocks?|wall street|investor'?s podcast|earnings (report|call)|"
-                r"portfolio update|buy the dip|s&p ?500|nasdaq|warren buffett|business explained)\b"), 'investing / business talk (you skip these)'),
+    # Ritch's picks, Oct 31: no podcasts, no military history, no family channels. Dec 26: money coaching, business coaching and investing are welcome again, get-rich channels are not
+    (MMO, MMO_WHY),
     (re.compile(r"(?i)\b(podcast|pod cast|full episode)\b"), 'podcast (you skip these)'),
     (re.compile(r"(?i)\b(ww1|ww2|wwii|world war|military history|warfare|wehrmacht|nazis?|third reich|vietnam war|korean war|war documentary|"
                 r"battle of (the )?\w+|d-day|tank battles?|fighter jets?)\b"), 'military / war history (you skip these)'),
     (re.compile(r"(?i)\b(family vlogs?|family channel|our family|mom of \d+|dad of \d+|mum of \d+|family of \d+|homeschool\w*|our kids|kids react)\b"), 'family channel (you skip these)'),
     (re.compile(r"(?i)\b(politics?|political|democrats?|republicans?|liberals?|conservatives?|trump|biden|maga|leftist|right[- ]wing|left[- ]wing|elections?|congress|parliament|socialism|communism|woke)\b"), 'politics (you skip these)'),
-    (re.compile(r"(?i)\b(religio\w*|christian\w*|church|bible|jesus|god's|sermon|prayer|islam\w*|muslim|quran|allah|hindu\w*|buddhis\w*|atheis\w*|apologetics|theology|catholic|scripture)\b"), 'religion (you skip these)'),
+    (RELIGION, RELIGION_WHY),
     (re.compile(r"(?i)\b(drama|spill(ing)? the tea|tea time|exposing|got cancel(l)?ed|callout|scandal|downfall of|gossip)\b"), 'drama / tea (you skip these)'),
     (re.compile(r"(?i)\b(gore|gory|graphic violence|disturbing footage|real death|brutal kill|dismember\w*|autopsy|crime scene photos)\b"), 'gore (you skip these)'),
-    (re.compile(r"(?i)\b(nsfw|onlyfans|sexy|thirst trap|hentai|lewd|adult content|stripper|fetish)\b|18\+"), 'sexual content (you skip these)')]
+    (re.compile(r"(?i)\b(nsfw|onlyfans|sexy|thirst trap|hentai|lewd|adult content|stripper|fetish|shoeplay|pantyhose)\b|18\+"), 'sexual content (you skip these)')]
 for _d in (BUSINESS_NICHES, CREATOR_NICHES, ALL_NICHES):   # searches that only find channels on your skip list waste quota
     for _n in list(_d): _d[_n] = [q for q in _d[_n] if not any(rx.search(q) for rx, _ in AVOID_TOPICS)]
 DRAMA_RX = next(rx for rx, why in AVOID_TOPICS if why.startswith('drama'))
@@ -627,10 +1042,45 @@ _lock = threading.RLock()   # one writer at a time: searches, email finder, Gmai
 BACKUPS = os.path.join(DATA, 'backups')
 class LeadsFileDamaged(Exception): pass
 def _read(p):
-    with open(p, encoding='utf-8') as f: d = json.load(f)
-    if not isinstance(d, list): raise ValueError('not a list')
-    return d
-_LIVE = {'L': None, 'idx': None, 'disk': None}   # the one in-memory list of leads; the disk copy follows it
+    """all leads from a file, one lead at a time. One json.load of a 340 MB file froze the window for seconds: nothing else in the app could run until it was done"""
+    was = gc.isenabled(); gc.disable()   # tens of thousands of new objects made Python look for garbage again and again while loading
+    try:
+        with open(p, 'rb') as f:
+            if f.readline().strip() == b'[':   # one lead per line (how it's saved now)
+                out, end, sep, buf = [], False, True, []
+                def take():   # 40 leads at a time: they share their field names (200 MB less memory), and the window still gets its turn every few ms
+                    if buf:
+                        x = json.loads(b'[' + b','.join(buf) + b']')
+                        if len(x) != len(buf): raise ValueError('damaged')
+                        out.extend(x); buf.clear()
+                for ln in f:
+                    ln = ln.strip()
+                    if end or not ln:
+                        if ln: raise ValueError('text after the end')
+                        continue
+                    if ln == b']': end = True; continue
+                    if not sep: raise ValueError('comma missing')
+                    sep = ln.endswith(b','); buf.append(ln[:-1] if sep else ln)
+                    if len(buf) >= 40: take()
+                take()
+                if not end: raise ValueError('cut off')
+                return out
+            f.seek(0); txt = f.read().decode('utf-8')
+        n = len(txt); ws = json.decoder.WHITESPACE.match; i = ws(txt, 0).end()
+        if txt[i:i + 1] != '[': raise ValueError('not a list')
+        out, one = [], json.JSONDecoder().raw_decode; i = ws(txt, i + 1).end()
+        if txt[i:i + 1] != ']':
+            while True:
+                x, i = one(txt, i); out.append(x); i = ws(txt, i).end(); c = txt[i:i + 1]
+                if c == ']': break
+                if c != ',': raise ValueError('damaged')
+                i = ws(txt, i + 1).end()
+        if ws(txt, i + 1).end() != n: raise ValueError('text after the end')
+        return out
+    finally:
+        if was: gc.enable()
+_LIVE = {'L': None, 'idx': None, 'pos': None, 'disk': None}   # the one in-memory list of leads; the disk copy follows it
+_FILE = {'order': None, 'since': set()}   # the leads as they stand in leads.json, line by line, and which changed after it was written: a save copies the lines that didn't change
 def _disk_key():
     try: st = os.stat(LEADS_FILE); return (st.st_mtime_ns, st.st_size)
     except Exception: return None
@@ -650,35 +1100,48 @@ def _read_disk():
             except Exception: continue
         raise LeadsFileDamaged('leads.json is damaged and no backup could be read')
 JOURNAL = LEADS_FILE + '.journal'   # small changes are appended here (milliseconds); leads.json is rewritten only now and then
-def _replay(L):
-    """apply the change journal on top of leads.json (a cut-off last line from a crash is skipped)"""
+def _replay(L, note=None):
+    """apply the change journal on top of leads.json (a cut-off last line from a crash is skipped). note(changed, removed) hears which leads it touched"""
     if not os.path.exists(JOURNAL): return L
-    pos = {l.get('channel_id'): i for i, l in enumerate(L)}; dead = set()
+    pos = {l.get('channel_id'): i for i, l in enumerate(L)}; dead = set(); hit, gone = set(), set()
     with open(JOURNAL, encoding='utf-8') as f:
         for line in f:
             try: r = json.loads(line)
             except Exception: continue
             if not isinstance(r, dict): continue   # junk line: never stop the app from opening
             if isinstance(r.get('l'), dict):
-                l = r['l']; c = l.get('channel_id'); i = pos.get(c)
+                l = r['l']; c = l.get('channel_id'); i = pos.get(c); hit.add(c); gone.discard(c)
                 if i is None or i in dead: pos[c] = len(L); L.append(l)
                 else: L[i] = l
             elif isinstance(r.get('d'), str):
-                i = pos.pop(r['d'], None)
+                i = pos.pop(r['d'], None); hit.discard(r['d']); gone.add(r['d'])
                 if i is not None: dead.add(i)
+    if note: note(hit, gone)
     return [l for i, l in enumerate(L) if i not in dead] if dead else L
+def loaded():
+    """are the leads in memory yet? (the window opens before that, with the saved view)"""
+    return _LIVE['L'] is not None
 def _live():
     """the live list. Re-read only if the file was changed by something else (a fix script) and we have nothing unsaved."""
+    if _LIVE['L'] is not None and (_PEND['t'] or _disk_key() == _LIVE['disk']): return _LIVE['L']   # no waiting for a save or a background job just to look
     with _lock:
         k = _disk_key()
         if _LIVE['L'] is None or (not _PEND['t'] and k != _LIVE['disk']):
             first = _LIVE['L'] is None
             if not first:   # the file was damaged or taken away while the app is open: what's in memory is the newest good copy, write it back
-                try: _read(LEADS_FILE)
+                try: L0 = _read(LEADS_FILE)
                 except Exception:
                     _DIRTY['full'] = True; _LIVE['disk'] = k; _schedule(); return _LIVE['L']
-            _LIVE['L'] = _replay(_read_disk()); _LIVE['disk'] = _disk_key() if k is None or not os.path.exists(LEADS_FILE) or _disk_key() != k else k; _LIVE['idx'] = None; _FP.clear(); _bump()
-            if first: threading.Timer(3.0, lambda: mutate(lambda L: None)).start()   # change-check snapshots ready before the first sync needs them
+            else: L0 = _read_disk()
+            order = [l.get('channel_id') for l in L0]; same = k is not None and _disk_key() == k   # not same: a backup was put in its place
+            _FILE['order'] = order if same and len(set(order)) == len(order) and None not in order else None
+            hit, gone = set(), set()
+            L = _replay(L0, lambda h, g: (hit.update(h), gone.update(g)))
+            _FILE['since'] = set(hit); _LIVE['disk'] = k if same else _disk_key(); _LIVE['L'] = L; _LIVE['idx'] = _LIVE['pos'] = None
+            if first and same:   # version 0 = leads.json exactly as it is on disk: the saved view the window opened with only needs what the journal changed
+                if hit or gone: _changed(hit, gone)
+            else: _rebuilt()
+            gc.freeze()   # the leads stay for as long as the app is open: Python's clean-up no longer walks through millions of values each time (up to a second, everything stopped)
         return _LIVE['L']
 def load_leads():
     """your own copy of all leads (safe to change; save with save_leads). Prefer leads_ro/mutate: they don't copy."""
@@ -686,15 +1149,74 @@ def load_leads():
     return pickle.loads(pickle.dumps(_live(), protocol=pickle.HIGHEST_PROTOCOL))
 SEARCHING = [0]   # >0 while a search runs: background jobs step aside
 _RO_N = [0]   # bumps every time the leads change (the page uses it to skip re-sending the list)
-_CHG = []   # (version, channel_id) for single-lead edits, or (version, None) = everything may have changed: the page then gets only what changed
-def _bump(cid=None):
-    _RO_N[0] += 1; _CHG.append((_RO_N[0], cid)); del _CHG[:-500]
+_VER = {}   # channel_id -> version it last changed in; _GONE = [(version, removed channel_id)]; _STRUCT = older versions than this can't be updated, only sent whole
+_GONE = []; _STRUCT = [0]
+def _changed(cids, gone=()):
+    _RO_N[0] += 1; v = _RO_N[0]
+    for c in cids: _VER[c] = v
+    for c in gone: _VER.pop(c, None); _GONE.append((v, c))
+def ver(cid): return (_STRUCT[0], _VER.get(cid, 0))
+def _rebuilt(): _RO_N[0] += 1; _STRUCT[0] = _RO_N[0]; _VER.clear(); _GONE.clear()
+def changes(v0):
+    """what changed after version v0: (channel_ids, removed ids), or None = too long ago, everything"""
+    with _lock:
+        if v0 < _STRUCT[0] or v0 > _RO_N[0]: return None
+        return [c for c, v in _VER.items() if v > v0], [c for v, c in _GONE if v > v0 and c not in _VER]
 def leads_ro():
     """all leads, read-only and instant (no copy). NEVER change what it returns; use mutate()/patch()."""
     return _live()
+_TL = {'v': None, 'st': {}, 'n': {}, 'w': set(), 'm': set()}; _TLL = threading.Lock()
+def _tally():
+    """how many leads per status, and who you've done anything with: only looks at what changed since last time (70,000 leads were counted again after every click)"""
+    with _TLL:
+        with _lock: L = leads_ro(); v = _RO_N[0]; idx = _index(); ch = changes(_TL['v']) if _TL['v'] is not None else None; todo = [(l.get('channel_id'), l) for l in L] if ch is None else [(c, idx.get(c)) for c in ch[0] + ch[1]]
+        if ch is None: _TL.update(st={}, n={}, w=set(), m=set())
+        st, n, w, m = _TL['st'], _TL['n'], _TL['w'], _TL['m']
+        for c, l in todo:
+            if c in st:
+                o = st.pop(c); n[o] -= 1; w.discard(c); m.discard(c)
+                if not n[o]: del n[o]
+            if l is None: continue
+            s = st[c] = l.get('status', 'new'); n[s] = n.get(s, 0) + 1
+            if s not in ('new', 'skip') or l.get('outreach') or l.get('history') or l.get('replied_at'): w.add(c)
+            if s == 'new' and l.get('email'): m.add(c)
+        _TL['v'] = v; return dict(n), list(w), list(m)
+_KEPT = {}   # name -> which leads pass a test, kept up to date
+def kept(name, test, key=None, order=True):
+    """the leads for which test(lead) is true, in list order: everyone is looked at once, after that only the ones that changed. test may only look at the lead itself;
+    if it depends on something else (a date), give that as key. order=False: in any order, for counting. Read-only, like leads_ro"""
+    with _TLL:
+        K = _KEPT.get(name)
+        with _lock: L = leads_ro(); v = _RO_N[0]; idx = _index(); ch = changes(K['v']) if K and K['key'] == key else None; todo = list(L) if ch is None else None
+        if ch is None: K = _KEPT[name] = {'key': key, 'ids': {l.get('channel_id') for l in todo if test(l)}}
+        else:
+            for c in ch[0] + ch[1]:
+                l = idx.get(c)
+                if l is not None and test(l): K['ids'].add(c)
+                else: K['ids'].discard(c)
+        K['v'] = v; w = list(K['ids'])
+    if order: return _ordered(w)
+    idx = _index(); return [idx[c] for c in w if c in idx]
+def _ordered(w):
+    idx = _index(); pos = _pos(); w = [c for c in w if c in pos and c in idx]; w.sort(key=pos.__getitem__); return [idx[c] for c in w]
+def counts(): return _tally()[0]
+def worked():
+    """the leads you've done anything with (written, sent, answered, skipped by hand...), in list order. Read-only, like leads_ro. The others can't have sent emails, replies or clients"""
+    return _pick(1)
+def mailable():
+    """new leads with an email address, in list order"""
+    return _pick(2)
+def _pick(i):
+    return _ordered(_tally()[i])
 def _index():
-    if _LIVE['idx'] is None: _LIVE['idx'] = {l.get('channel_id'): l for l in _live()}
-    return _LIVE['idx']
+    L = _live(); x = _LIVE['idx']
+    if x is None:
+        with _lock: L = _live(); x = _LIVE['idx'] = {l.get('channel_id'): l for l in L}
+    return x
+def _pos():
+    with _lock:
+        if _LIVE['pos'] is None: _LIVE['pos'] = {l.get('channel_id'): i for i, l in enumerate(_live())}
+        return _LIVE['pos']
 def get_lead(cid):
     """one lead (your own copy, safe to change), without copying all of them"""
     import copy
@@ -750,7 +1272,7 @@ def _tag_new_soon(ids):
             for l in L:
                 t = T.get(l.get('channel_id'))
                 if t is not None: l.update(relabel(l, t))
-        mutate(f)
+        mutate(f, T)
     threading.Thread(target=run, daemon=True).start()
 def ai_categorize(n=40):
     """Claude (Haiku) reads ~40 channels' video titles + About + YouTube topics and names their category. -> leads done.
@@ -769,14 +1291,16 @@ def ai_categorize(n=40):
         if not lab: continue
         u = {'niche': lab, 'niche_ai': eng or 'claude', 'niche_why': 'Claude read their videos', 'niche_conf': 0.95}
         if lab in ('cars', 'motorcycles') and (l.get('status') or 'new') == 'new': u.update(status='skip', hidden_why='cars / motorcycles (you skip these)')
+        elif (l.get('status') or 'new') == 'new' and RELIGION.channel('', '', [], lab, True): u.update(status='skip', hidden_why=RELIGION_WHY)   # Claude read their videos: they're about religion
+        elif (l.get('status') or 'new') == 'new' and SKIP_LABEL.search(lab): u.update(status='skip', hidden_why=MMO_WHY if MMO.search(lab) else TECH_WHY)   # found by a money or investing search, but it's one of the kinds you still skip
         if lab != l.get('niche'): u['proof'] = proof_for(lab, l.get('mode', 'business'))
         upd[l['channel_id']] = u
     def f(Lx):
         for x in Lx:
             if x['channel_id'] in upd and not x.get('niche_lock'): x.update(upd[x['channel_id']])
-    if upd: mutate(f); sheet_mark()
+    if upd: mutate(f, upd); sheet_mark()
     return len(upd)
-def hide_avoided():
+def hide_avoided(only=None):
     """leads you haven't contacted that are about a topic you skip (cars / motorcycles...): moved to Skipped, never deleted"""
     def f(L):
         n = 0
@@ -784,10 +1308,45 @@ def hide_avoided():
             if (l.get('status') or 'new') != 'new' or l.get('mode') == 'manual': continue
             vt = [t for t in (l.get('video_titles') or []) if t]
             for rx, why in AVOID_TOPICS:
-                if (str(l.get('niche') or '') in ('cars', 'motorcycles') and rx is CARS_RX) or rx.search((l.get('title') or '') + ' ' + (l.get('about') or '')[:400]) or (vt and sum(1 for t in vt if rx.search(t)) >= max(3, len(vt) * 0.35)):
+                if only and why != only: continue
+                if rx is RELIGION: hit = rx.channel(l.get('title'), about_self(l.get('about')), vt, l.get('niche'), True) if l.get('niche_ai') else False   # not read by Claude yet: it does that within minutes and hides it then
+                elif rx is MMO: hit = rx.channel(l.get('title'), about_self(l.get('about')), vt)
+                else: hit = (str(l.get('niche') or '') in ('cars', 'motorcycles') and rx is CARS_RX) or rx.search((l.get('title') or '') + ' ' + (l.get('about') or '')[:400]) or (vt and sum(1 for t in vt if rx.search(t)) >= max(3, len(vt) * 0.35))
+                if hit:
                     l['status'] = 'skip'; l['hidden_why'] = why; l.setdefault('history', []).append({'t': _now().isoformat()[:19], 'status': 'skip'}); n += 1; break
         return n
     n = mutate(f); sheet_mark(); return n
+def money_back():
+    """Ritch, Dec 26: money coaching, business coaching and investing are welcome again. Leads the app hid only for that come back as To email.
+    One you skipped by hand (a second "skip" in its history) or that breaks another rule stays in Skipped. -> (ids that came back, ids to score again)"""
+    back, again = [], []
+    def f(L):
+        for l in L:
+            if l.get('mode') == 'manual': continue
+            if l.get('status') == 'skip' and l.get('hidden_why') in OLD_MONEY_WHY:
+                if sum(1 for h in l.get('history') or [] if h.get('status') == 'skip') != 1 or l.get('outreach'): continue
+                why = still_skipped(l)
+                if why: l['hidden_why'] = why; continue
+                l['status'] = 'new'; l['hidden_why'] = None; l.setdefault('history', []).append({'t': _now().isoformat()[:19], 'status': 'new', 'via': 'money and investing allowed'}); back.append(l['channel_id'])
+            elif (l.get('status') or 'new') != 'new' or not any('now outside your filters' in str(r) and any(w in str(r) for w in OLD_MONEY_WHY) for r in l.get('reasons') or []): continue
+            again.append(l['channel_id'])
+        return len(back)
+    mutate(f)
+    if back: sheet_mark()
+    return back, again
+def still_skipped(l):
+    """the rule (other than the old money / investing ones) that keeps this lead out, or ''"""
+    t, about, vt, n = l.get('title') or '', about_self(l.get('about')), [x for x in l.get('video_titles') or [] if x], str(l.get('niche') or '')
+    if n in SKIP_NICHES: return SKIP_NICHES[n]
+    if SKIP_LABEL.search(n): return MMO_WHY if MMO.search(n) else TECH_WHY
+    if tech_topic(t, about, vt): return TECH_WHY
+    for rx, why in AVOID_TOPICS:
+        if rx is RELIGION: hit = rx.channel(t, about, vt, n, bool(l.get('niche_ai')))
+        elif rx is MMO: hit = rx.channel(t, about, vt)
+        elif rx in (CARS_RX, DRAMA_RX): hit = rx.search(t) or len({str(m).lower() for m in rx.findall(about[:400])}) >= 2 or sum(1 for x in vt if rx.search(x)) >= max(3, len(vt) * 0.35)
+        else: hit = rx.search(t + ' ' + about[:400]) or sum(1 for x in vt if rx.search(x)) >= max(3, len(vt) * 0.35)
+        if hit: return why
+    return ''
 def fix_categories(fetch=True, progress=None):
     """one-time: give every saved lead an accurate category. Backs up leads.json first (never deleted)."""
     try:
@@ -813,22 +1372,35 @@ def fix_categories(fetch=True, progress=None):
     def f(Lx):
         for x in Lx:
             if x['channel_id'] in upd: x.update(upd[x['channel_id']])
-    mutate(f); sheet_mark()
+    mutate(f, upd); sheet_mark()
     return {'checked': len(leads), 'changed': changed, 'backup': bak}
+def _append(new):
+    """new leads at the end of the list (skips ones you have). -> the ones added"""
+    with _lock:
+        L = _live(); idx = _index(); pos = _pos(); add = []
+        for l in new:
+            c = l['channel_id']
+            if c in idx: continue
+            pos[c] = len(L); L.append(l); idx[c] = l; add.append(c)
+        if add: _touched(add)
+        return add
 def add_leads(new):
     """several new leads in ONE save (a search finds them in bursts: one write instead of one per lead)"""
     if not new: return 0
-    def f(L):
-        have = {x['channel_id'] for x in L}; n = 0
-        for l in new:
-            if l['channel_id'] not in have: L.append(l); have.add(l['channel_id']); n += 1
-        return n
-    n = mutate(f)
+    n = len(_append(new))
     if n: _tag_new_soon([l.get('channel_id') for l in new if l.get('mode') != 'manual'])
     return n
+def remove_leads(ids):
+    """take leads out of the list. -> the removed leads"""
+    ids = set(ids)
+    with _lock:
+        L = _live(); gone = [l for l in L if l.get('channel_id') in ids]
+        if gone:
+            L[:] = [l for l in L if l.get('channel_id') not in ids]; _LIVE['idx'] = _LIVE['pos'] = None
+            _touched((), {l.get('channel_id') for l in gone})
+        return gone
 _BAK_T = [0.0]; _PEND = {'t': None}
 _DIRTY = {'full': False, 'cids': set(), 'dead': set()}   # what the next write has to put on disk
-_FP = {}   # id(lead) -> snapshot as of the last change check (tells mutate() which leads it really changed)
 _D, _Li = dict, list
 def _nest(l):
     return [(k, v.copy(), tuple(len(x) for x in v.values() if x.__class__ is _Li or x.__class__ is _D)) if v.__class__ is _D else (k, len(v))
@@ -841,14 +1413,69 @@ def save_leads(L):
     """replace all leads. The app sees it at once; the disk write happens a moment later in the background (several quick changes = one write)."""
     if not isinstance(L, list): return
     with _lock:
-        _LIVE['L'] = L; _LIVE['idx'] = None; _FP.clear(); _DIRTY['full'] = True; _bump(); _schedule()
+        _LIVE['L'] = L; _LIVE['idx'] = _LIVE['pos'] = None; _DIRTY['full'] = True; _rebuilt(); _schedule()
 def _schedule():
     if not _PEND['t']:
         _PEND['t'] = threading.Timer(0.5, flush_leads); _PEND['t'].daemon = True; _PEND['t'].start()
-def _write_full(L, closing=False):
-    data = json.dumps(L, separators=(',', ':'))
-    tmp = LEADS_FILE + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f: f.write(data); f.flush(); os.fsync(f.fileno())
+ON_FULL = [None]   # called after leads.json was written: the app saves the view its window opens with
+_enc = json.JSONEncoder(separators=(',', ':')).encode
+def _lines(L, idx, order, since):
+    """leads.json line by line. A lead that didn't change is copied from the file as it is: only the changed ones are written anew"""
+    if order:
+        rank = {c: i for i, c in enumerate(order)}; last = -1; n = len(L)   # leads after the first new (or removed and put back) one go to the end, in the order you see them
+        for i, l in enumerate(L):
+            k = rank.get(l.get('channel_id'), -1)
+            if k <= last: n = i; break
+            last = k
+        tail = {l.get('channel_id') for l in L[n:]}
+        with open(LEADS_FILE, 'rb') as f:
+            if f.readline().strip() != b'[': raise ValueError('old layout')
+            for c in order:
+                ln = f.readline().strip(); l = idx.get(c)
+                if l is None or c in tail: continue   # removed, or comes later
+                if c in since: yield c, _enc(l).encode(); continue
+                if ln[-1:] == b',': ln = ln[:-1]
+                if ln[:1] != b'{' or ln[-1:] != b'}' or c.encode() not in ln: raise ValueError('not the file we wrote')
+                yield c, ln
+            if f.readline().strip() != b']': raise ValueError('not the file we wrote')
+        for l in L[n:]: yield l.get('channel_id'), _enc(l).encode()
+    else:
+        for l in L: yield l.get('channel_id'), _enc(l).encode()
+def _write_full(L=None, closing=False):
+    with _WLK:
+        with _lock:   # a picture of now: what changes while this is written goes to the journal afterwards
+            L = list(_live() if L is None else L); idx = {l.get('channel_id'): l for l in L}
+            order, since = _FILE['order'], set(_FILE['since']); _FILE['since'] = set(); ver = _RO_N[0]
+            if _DIRTY['full'] or len(idx) != len(L): order = None
+            else: since |= _DIRTY['cids']
+        try:   # once: the file as the older versions wrote it stays next to the new one
+            keep = LEADS_FILE + '.before_v161'
+            if not os.path.exists(keep) and os.path.exists(LEADS_FILE):
+                with open(LEADS_FILE, 'rb') as f: old = f.read(2) == b'[{'
+                if old: shutil.copyfile(LEADS_FILE, keep + '.tmp'); os.replace(keep + '.tmp', keep)
+        except OSError: pass
+        tmp = LEADS_FILE + '.tmp'
+        def put(order):
+            buf = []; wrote = []
+            with open(tmp, 'wb', buffering=1 << 20) as f:
+                f.write(b'[')
+                for c, ln in _lines(L, idx, order, since):
+                    buf.append(ln); wrote.append(c)
+                    if len(buf) >= 100: f.write((b',\n' if len(wrote) > len(buf) else b'\n') + b',\n'.join(buf)); buf = []
+                if buf: f.write((b',\n' if len(wrote) > len(buf) else b'\n') + b',\n'.join(buf))
+                f.write(b'\n]'); f.flush(); os.fsync(f.fileno())
+            if len(wrote) != len(L): raise ValueError('wrong number of leads')
+            return wrote
+        try:
+            try: wrote = put(order)
+            except (ValueError, FileNotFoundError):
+                if not order: raise
+                wrote = put(None)   # anything unexpected in the old file: write every lead from memory
+            _finish_full(L, wrote if len(idx) == len(L) and None not in idx else None, tmp, closing, ver)
+        except BaseException:
+            with _lock: _FILE['since'] |= since
+            raise
+def _finish_full(L, order, tmp, closing, ver):
     bak = LEADS_FILE + '.bak'
     with _lock:
         swap(tmp, LEADS_FILE)
@@ -857,7 +1484,10 @@ def _write_full(L, closing=False):
         except Exception:   # busy (antivirus, backup tool): empty it instead, or its old changes would undo this save at the next start
             try: open(JOURNAL, 'w').close()
             except Exception: pass
-        _LIVE['disk'] = _disk_key()
+        _LIVE['disk'] = _disk_key(); _FILE['order'] = order
+    if ON_FULL[0]:
+        try: ON_FULL[0](L, ver, _LIVE['disk'])
+        except Exception: pass   # only makes the next start faster
     try:   # last good copy = this save, not the one before it (that one could be thousands of leads behind). Never replaced by a list half its size
         if (time.time() - _BAK_T[0] > 600 or closing) and (not os.path.exists(bak) or os.path.getsize(LEADS_FILE) > os.path.getsize(bak) * 0.5):
             shutil.copyfile(LEADS_FILE, bak + '.tmp'); os.replace(bak + '.tmp', bak); _BAK_T[0] = time.time()
@@ -868,6 +1498,7 @@ def _write_full(L, closing=False):
             os.makedirs(BACKUPS, exist_ok=True); shutil.copyfile(LEADS_FILE, day)
             for old in sorted(os.listdir(BACKUPS))[:-14]: os.remove(os.path.join(BACKUPS, old))
     except Exception: pass
+_WLK = threading.RLock()   # one save at a time; _lock (short) guards the list itself, so clicks never wait for the disk
 SAVE_BAD = [None]; ON_SAVE = [None]   # the app shows "the disk is full" once, and "saved again" when it works
 def flush_leads(compact=False):
     """a write that fails (disk full, file locked) keeps its changes and tries again every few seconds. They used to count as saved"""
@@ -887,20 +1518,24 @@ def flush_leads(compact=False):
         SAVE_BAD[0] = None
         if ON_SAVE[0]: ON_SAVE[0](None)
 def _flush(compact, took):
-    """write what changed. Normally: append the changed leads to the journal (a few KB, instant). The whole 200 MB
+    """write what changed. Normally: append the changed leads to the journal (a few KB, instant). The whole
     leads.json is rewritten only when the list was replaced/reordered, when the journal gets big, or when the app closes."""
-    with _lock:
-        if not _PEND['t'] and not compact: return
-        _PEND['t'] = None; L = _LIVE['L']
-        if L is None: return
-        jsz = os.path.getsize(JOURNAL) if os.path.exists(JOURNAL) else 0
-        full = _DIRTY['full'] or not os.path.exists(LEADS_FILE) or jsz > 40e6 or (compact and (jsz or _DIRTY['cids'] or _DIRTY['dead']))
-        if not full:
-            idx = _index(); lines = [json.dumps({'d': c}) for c in _DIRTY['dead']]
-            pos = {l.get('channel_id'): i for i, l in enumerate(L)}   # in list order, so new leads come back in the same order
-            lines += [json.dumps({'l': idx[c]}, separators=(',', ':')) for c in sorted((c for c in _DIRTY['cids'] if c in idx), key=lambda c: pos.get(c, 0))]
-        took.update(full=full, cids=_DIRTY['cids'], dead=_DIRTY['dead'])   # exactly what this write is about: goes back if it fails
-        _DIRTY['full'] = False; _DIRTY['cids'] = set(); _DIRTY['dead'] = set()
+    with _WLK:
+        with _lock:
+            if not _PEND['t'] and not compact: return
+            _PEND['t'] = None; L = _LIVE['L']
+            if L is None: return
+            jsz = os.path.getsize(JOURNAL) if os.path.exists(JOURNAL) else 0
+            full = _DIRTY['full'] or not os.path.exists(LEADS_FILE) or jsz > 40e6 or (compact and (jsz or _DIRTY['cids'] or _DIRTY['dead']))
+            if not full:
+                idx = _index(); lines = [json.dumps({'d': c}) for c in _DIRTY['dead']]; cids = [c for c in _DIRTY['cids'] if c in idx]
+                if len(cids) > 1: pos = _pos(); cids.sort(key=lambda c: pos.get(c, 0))   # in list order, so new leads come back in the same order
+                lines += ['{"l":' + _enc(idx[c]) + '}' for c in cids]
+            else:
+                if _DIRTY['full']: _FILE['order'] = None
+                _FILE['since'] |= _DIRTY['cids']
+            took.update(full=_DIRTY['full'], cids=_DIRTY['cids'], dead=_DIRTY['dead'])   # exactly what this write is about: goes back if it fails
+            _DIRTY['full'] = False; _DIRTY['cids'] = set(); _DIRTY['dead'] = set()
         if not full:
             if lines:
                 with open(JOURNAL, 'a+b') as f:   # a cut-off last line (PC died mid-write) must not swallow this one
@@ -908,42 +1543,55 @@ def _flush(compact, took):
                     if f.tell():
                         f.seek(-1, 2); cut = f.read(1) != b'\n'; f.seek(0, 2)
                     f.write((('\n' if cut else '') + '\n'.join(lines) + '\n').encode('utf-8')); f.flush(); os.fsync(f.fileno())
+                with _lock: _FILE['since'] |= took['cids']
             return
-    _write_full(L, compact)
+        _write_full(L, compact)
+def _view_ok():
+    """does the saved list the window opens with belong to this leads.json?"""
+    try:
+        with open(LEADS_FILE + '.view', encoding='utf-8') as f: return tuple(json.loads(f.readline()).get('key') or ()) == _disk_key()
+    except Exception: return False
+def close_leads():
+    """the app closes. Everything is on disk already except the last half second. A small journal may stay for next time (the start reads it in no time);
+    a big one, or no fresh backup copy of today: write leads.json anew (5 seconds)"""
+    flush_leads()
+    try:
+        day = os.path.join(BACKUPS, f'leads-{_now().strftime("%Y-%m-%d")}.json')
+        if not SAVE_BAD[0] and not _DIRTY['full'] and os.path.getsize(JOURNAL) < 3e6 and os.path.exists(day) and os.path.getmtime(LEADS_FILE + '.bak') >= os.path.getmtime(LEADS_FILE) and _view_ok(): return
+    except OSError: pass   # no journal: nothing to do in a full save either
+    flush_leads(compact=True)
+    if not _view_ok() and ON_FULL[0] and _LIVE['L'] is not None and not SAVE_BAD[0]: _DIRTY['full'] = True; flush_leads(compact=True)   # nothing changed, but the window has no saved list to open with
 import atexit; atexit.register(lambda: flush_leads(compact=True))   # never lose the last change when the app closes; leaves one tidy leads.json
 
-def mutate(fn):
-    """change leads in place: fn(list) edits the live list; no copying of 30,000 leads per click.
-    Afterwards only the leads that really changed are saved and sent to the page (a sync that changes nothing costs nothing)."""
+def _touched(cids, dead=()):
+    """these leads changed / went away: save them and tell the page"""
+    _DIRTY['cids'].update(cids); _DIRTY['dead'].update(dead); _DIRTY['cids'].difference_update(dead)
+    _changed(cids, dead); _schedule()
+def mutate(fn, ids=None):
+    """change leads in place. ids = the leads fn is about: it gets a list of only those, so a click or a background job never goes
+    through the whole list (with 70,000 leads that took seconds, and every button waited for it).
+    Without ids: fn(list) may do anything, and every lead is compared before and after. Only for one-time clean-ups."""
     with _lock:
-        L = _live()
-        if not _FP or len(_FP) != len(L): _FP.clear(); _FP.update((id(l), _fp(l)) for l in L)
-        before = {id(l): l.get('channel_id') for l in L}
+        if ids is not None:
+            idx = _index(); sub = [idx[c] for c in dict.fromkeys(ids) if c in idx]
+            if len(sub) <= 1000: before = [copy.deepcopy(l) for l in sub]; same = lambda l, b: l == b
+            else: before = [_fp(l) for l in sub]; same = _same
+            r = fn(sub); ch = [l.get('channel_id') for l, b in zip(sub, before) if not same(l, b)]
+            if ch: _touched(ch)
+            return r
+        L = _live(); before = {id(l): (l, _fp(l)) for l in L}
         r = fn(L)
-        now = set(); changed = []
-        for l in L:
-            i = id(l); now.add(i)
-            if not _same(l, _FP.get(i)): _FP[i] = _fp(l); changed.append(l.get('channel_id'))
-        dead = [c for i, c in before.items() if i not in now]
-        for i in [i for i in _FP if i not in now]: del _FP[i]
-        if not changed and not dead: return r
-        _LIVE['idx'] = None
-        live_ids = {l.get('channel_id') for l in L}
-        _DIRTY['dead'].update(c for c in dead if c not in live_ids); _DIRTY['cids'].update(changed)
-        if dead or len(changed) > 2000: _bump()   # huge changes / removals: the page reloads the list
-        else:
-            for c in changed: _bump(c)
-        _schedule(); return r
+        now = {id(l) for l in L}; ch = [l.get('channel_id') for l in L if id(l) not in before or not _same(l, before[id(l)][1])]
+        live = {l.get('channel_id') for l in L}; dead = {x[0].get('channel_id') for i, x in before.items() if i not in now} - live
+        if not ch and not dead: return r
+        _LIVE['idx'] = _LIVE['pos'] = None; _touched(ch, dead); return r
 def patch(cid, **kw):
     with _lock:
         l = _index().get(cid)
-        if l is None or l not in _live(): return mutate(lambda L: next((x.update(kw) or x for x in L if x['channel_id'] == cid), None))
-        l.update(kw); _FP[id(l)] = _fp(l); _DIRTY['cids'].add(cid); _bump(cid); _schedule(); return l
+        if l is None: return None
+        l.update(kw); _touched([cid]); return l
 def add_lead(lead):
-    def f(L):
-        if lead['channel_id'] in {x['channel_id'] for x in L}: return False
-        L.append(lead); return True
-    ok = mutate(f)
+    ok = bool(_append([lead]))
     if ok and lead.get('mode') != 'manual': _tag_new_soon([lead['channel_id']])
     return ok
 DEFAULT_SOURCES = [{'name': 'Cold email', 'on': True}, {'name': 'YT Jobs', 'on': True}, {'name': 'Actively Hiring', 'on': False},
@@ -972,6 +1620,12 @@ def _read_settings():
         if good(txt): return txt
     except (OSError, ValueError): pass
     return _SCACHE.get('txt') if os.path.exists(SETTINGS_FILE) and _SCACHE.get('txt') else None
+def yt_auto():
+    """may SwipeReach ask YouTube's website for captions by itself? Off since 27 Dec: YouTube's terms forbid it and it got Ritch's connection limited. Ritch pastes the transcript instead"""
+    return load_settings().get('yt_auto') is True
+def yt_down():
+    """video pictures and clips downloaded with yt-dlp: off since 27 Dec (against YouTube's terms, and the reads YouTube minds most)"""
+    return load_settings().get('yt_down') is True
 def load_settings():
     d = {'v': 12, 'min_subs': 1000, 'max_subs': 300000, 'cr_min_subs': 20000, 'cr_max_subs': 400000, 'cr_min_views': 10000, 'cr_need_money': True, 'max_searches': 12, 'per_query': 50, 'days_recent': 120, 'min_tier': 'MEDIUM', 'sources': [dict(x) for x in DEFAULT_SOURCES]}
     # read cache: settings are loaded hundreds of times a second in loops over 30,000 leads; the file is only re-read when it changed
@@ -993,6 +1647,9 @@ def load_settings():
         d['v'] = 6; d['_rescore'] = True
         try: save_settings(d)
         except Exception: pass
+    if not d.get('small_biz_v1'):   # Dec 26 (Ritch: business owners "have the most money even with little subs"): smaller business channels are looked at too. Once: your own number is left alone
+        d['small_biz_v1'] = 1
+        if int(d.get('min_subs') or 0) == 1000: d['min_subs'] = 300
     return _Settings(d, base)
 class _Settings(dict):
     """settings as loaded, plus a snapshot: saving writes only what YOU changed, on top of what's on disk now.
@@ -1044,11 +1701,13 @@ def real_editor(name, title=''):
     if not name or (name[0] != '@' and _NOT_EDITOR.search(name)): return False
     a, b = flat(name), flat(title)
     return len(a) >= 2 and not (b and (a == b or (len(a) >= 4 and (b.startswith(a) or a.startswith(b) and len(b) >= 4))))
+@functools.lru_cache(maxsize=256)
+def _ed_in(d): return ls().editor_credits([{'description': d}])   # asked three times for the same video
 def editor_credits(vids, title=''):
     """(how many videos credit a real editor, their names)"""
     n, who = 0, []
     for v in vids or []:
-        k, names = ls().editor_credits([v]); names = [_ED_TAIL.sub('', x) for x in names if real_editor(x, title)]
+        k, names = _ed_in(str((v or {}).get('description') or '')); names = [_ED_TAIL.sub('', x) for x in names if real_editor(x, title)]
         if k and names:
             n += 1; who += [x for x in names if x not in who]
     return n, who
@@ -1119,6 +1778,7 @@ ORG_ABOUT = re.compile(r"(?i)\b(?:(?:we are|we're|is|as) (?:an?|the) (?:[\w'&,-]
                        r"official (?:youtube )?(?:channel|page|account) (?:of|for) (?:the )?(?:[\w'&,-]+ ){0,5}(?:company|university|college|institute|foundation|hospital|news|ministry|government)\b|"
                        r"(?:university|college|institute|ministry|hospital|foundation) of \w+(?:'s)? (?:official|channel|youtube)|our company\b|breaking news|latest news|news (?:network|organi[sz]ation|outlet|channel)|"
                        r"physics ?wallah|byju|unacademy|mckinsey|deloitte)")
+_SMALL_CO = re.compile(r"(?i)company\W*$")
 _NEGATED = re.compile(r"(?i)\b(?:no|not|never|without|zero|isn'?t|aren'?t|don'?t|former|formerly|ex|quit|left|retired|used to|instead of|tired of|avoid(?:ing)?)\b[\s-]+(?:[\w'-]+[\s,]+){0,3}?(?=(?:ai|legal|tax|real|lawyer|attorney|account|book|mortgage|insur|crypto|forex|stock|day|cpa|realtor|car|mechanic|motor|drama|scandal|gossip|politic|religio|podcast|facebook|faceless|dropship)\w*)(?:[\w'-]+)(?: (?:estate|advice|agent|broker|generated|market|tools?|ads?|trad\w+))?")
 def about_self(about):
     """the about text without what they say they are NOT: "no drama, no politics", "this is not legal advice", "former accountant" """
@@ -1127,6 +1787,7 @@ _LOOPS = re.compile(r"(?i)\b(?:(?:rain|ocean|nature|sleep|forest|water|fan|thund
 _SONGS = re.compile(r"(?i)\(?\b(?:official (?:music |lyrics? )?(?:video|audio|visuali[sz]er)|lyrics? video|visuali[sz]er\)|provided to youtube)")
 _EDITORS = re.compile(r"(?i)\b(?:video[- ]edit(?:ing|ors?)|post[- ]production|(?:edit(?:ing)? (?:in|with) )?(?:premiere pro|davinci resolve|final cut pro))\b")
 _EDIT_T = re.compile(r"(?i)\b(?:edit(?:ing|ors?|s)? (?:youtube |my |your )?(?:videos?|workflow|breakdown|for (?:youtube|creators))|video edit\w*|retention editing|premiere(?: pro)?|davinci|final cut|after effects|transitions?|color grading|editing (?:tips|workflow|breakdown|tutorial))\b")
+for _n in ('PAY_WORDS', 'SPONSOR_WORDS', 'AFFILIATE_WORDS', 'OWNER_WORDS', '_NOT_SP', 'TEAM_ROLES', '_COIN_TIP', '_COIN'): globals()[_n] = Quick(globals()[_n])
 def analyze(info, vids, mode, rules=None):
     """Returns dict with score 0-100, tier, reasons, needs/pay/growth parts. Pure function (tested)."""
     desc = (info.get('description') or '') + ' ' + (info.get('keywords') or '')
@@ -1144,14 +1805,22 @@ def analyze(info, vids, mode, rules=None):
     about = about_self(info.get('description'))
     ai_ = [m.lower() for m in EXCLUDE_RE.findall(title + ' ' + about)]; ai_t = sum(1 for v in vids if EXCLUDE_RE.search(v.get('title') or ''))
     if EXCLUDE_RE.search(title) or [m for m in ai_ if not m.startswith('ai tool')] or ai_t >= 2: X.append('AI/ads content (excluded)')
-    if TECH_RE.search(title + ' ' + about[:600]): X.append('technical/finance/legal niche (excluded)')
+    if tech_topic(title, about, [v.get('title') for v in vids]): X.append('technical/finance/legal niche (excluded)')
     alltxt = title + ' ' + ' '.join(v.get('title', '') for v in vids[:10])
     nonlatin = sum(1 for ch in alltxt if ord(ch) > 0x24F and ch.isalpha()) / max(1, sum(1 for ch in alltxt if ch.isalpha()))
     lang_rx = r'(?i)\b(hindi|urdu|bangla|bengali|tamil|telugu|malayalam|marathi|kannada|tagalog|t[üu]rk[çc]e|bahasa|español|portugu[eê]s|deutsch|fran[çc]ais|arabic|nepali)\b(?! (?:calligraphy|coffee|food|recipes?|cooking|cuisine|bread|desserts?|sweets|style|tea|design|patterns?|art)\b)'
     if nonlatin > 0.15 or re.search(lang_rx, title) or sum(1 for v in vids[:10] if re.search(lang_rx, v.get('title') or '')) >= 2:   # one "Arabic coffee" video isn't an Arabic channel
         X.append('not an English channel')
-    if ORG_RE.search(title) or ORG_ABOUT.search(about[:300]): X.append('company / institution channel (in-house team)')
+    org = ORG_RE.search(title) or ORG_ABOUT.search(about[:300])
+    if org and mode == 'business' and subs <= 100000 and _SMALL_CO.search(org.group(0)) and not [m for rx, t in ((ORG_RE, title), (ORG_ABOUT, about[:300])) for m in rx.finditer(t) if not _SMALL_CO.search(m.group(0))]: org = None   # a small company is a business that can pay (Ritch, Dec 26)
+    if org: X.append('company / institution channel (in-house team)')
     for rx, why in AVOID_TOPICS:   # topics Ritch doesn't edit: channel name/about, or a big share of recent videos
+        if rx is RELIGION:
+            if rx.channel(title, about, [v.get('title') for v in vids]): X.append(why); break
+            continue
+        if rx is MMO:
+            if rx.channel(title, about, [v.get('title') for v in vids]): X.append(why); break
+            continue
         hits = sum(1 for v in vids if rx.search(v.get('title') or ''))
         inab = {str(m).lower() for m in rx.findall(about[:400])} if rx in (CARS_RX, DRAMA_RX) else rx.search(about[:400])   # "mechanics of a hinge", "drama lessons", "Sewing at tea time": one word in the about text isn't the topic
         if rx.search(title) or (len(inab) >= 2 if isinstance(inab, set) else inab) or (vids and hits >= max(3, len(vids) * 0.35)): X.append(why); break
@@ -1270,7 +1939,7 @@ def analyze(info, vids, mode, rules=None):
         money_b = sponsors > 0 or bool(ed_n) or bool(site) or bool(PAY_WORDS.search(desc) or PAY_WORDS.search(vdesc)) or bool(AFFILIATE_WORDS.search(vdesc)) or any(h in ('Patreon', 'Membership', 'Merch/Shop', 'Sponsorships', 'Course', 'Paid Subscription') for h in oh)
         need_b = max(1000, min(5000, int(subs * 0.03)))
         if med < 300: cap = 'MEDIUM'; R.append('very few views per video')   # sells something, but 60 people watch: an editor changes nothing for them yet
-        if med < need_b and not (site or PAY_WORDS.search(desc)): X.append(f'under {need_b:,} views per video')   # a business owner selling lessons/services pays from the business, not the views
+        if med < need_b and not (site or PAY_WORDS.search(desc) or really_sells(vdesc)): X.append(f'under {need_b:,} views per video')   # a business owner selling lessons/services pays from the business, not the views
         if not money_b: X.append('no sponsors or paid products yet')
     tier = 'EXCLUDED' if X else ('HIGH' if score >= 62 else 'MEDIUM' if score >= 42 else 'LOW')
     if cap == 'MEDIUM':
@@ -1324,7 +1993,7 @@ def lead_from(info, vids, a, mode, niche, query):
     site2 = own_site(info.get('description') or '', vids, info.get('title') or '', email or '')
     if site2: a['website'] = site2
     vd = '\n'.join((v.get('description') or '')[:600] for v in vids[:6])
-    fn, fc, fs = guess_name(info.get('title') or '', info.get('description') or '', email or '', vd)
+    fn, fc, fs = guess_name(info.get('title') or '', info.get('description') or '', email or '', vd, site2 or '')
     lv = next((v for v in vids if (v.get('duration_seconds') or 0) >= 240 or v.get('was_live')), vids[0] if vids else {})
     cu = info.get('custom_url') or ''
     url = f"https://www.youtube.com/{cu}" if cu and cu.startswith('@') else f"https://www.youtube.com/channel/{info.get('channel_id')}"
@@ -1363,14 +2032,14 @@ def enrich(l):
     def f(L):
         for x in L:
             if x['channel_id'] == l['channel_id'] and not x.get('email'): x['email'] = email
-    mutate(f)
+    mutate(f, [l['channel_id']])
     return email
 
-def rescore_leads(fetch=True, progress=None, pause=lambda: False):
+def rescore_leads(fetch=True, progress=None, pause=lambda: False, only=None):
     """re-score saved leads with the current rules. Uses saved channel data, and fetches it again when it has expired
     (about 3 quota units per lead). Also re-checks email, website and first name with the stricter rules."""
     from concurrent.futures import ThreadPoolExecutor
-    L = ls(); S = load_settings(); leads = [dict(x) for x in leads_ro() if x.get('mode') != 'manual']; upd = {}; changed = [0]; done = [0]
+    L = ls(); S = load_settings(); leads = [dict(x) for x in leads_ro() if x.get('mode') != 'manual' and (only is None or x.get('channel_id') in only)]; upd = {}; changed = [0]; done = [0]
     run = Run()
     def one(l):
         cid = l['channel_id']
@@ -1400,7 +2069,8 @@ def rescore_leads(fetch=True, progress=None, pause=lambda: False):
                 vd = '\n'.join((v.get('description') or '')[:600] for v in vids[:6])
                 fn, fc, fs = guess_name(info.get('title') or '', info.get('description') or '', u.get('email', em), vd)
                 u['first_name'] = fn if fc >= 3 else ''; u['name_guess'] = {'name': fn, 'conf': fc, 'src': fs}
-            if tier != l.get('tier'): changed[0] += 1
+            u.update(rate(dict(l, **u), [u['score'], u['tier']]))
+            if u['tier'] != l.get('tier'): changed[0] += 1
             upd[cid] = u
         finally:
             done[0] += 1
@@ -1409,7 +2079,7 @@ def rescore_leads(fetch=True, progress=None, pause=lambda: False):
     def f(Lx):
         for x in Lx:
             if x['channel_id'] in upd: x.update(upd[x['channel_id']])
-    mutate(f); sheet_mark()
+    mutate(f, upd); sheet_mark()
     return changed[0]
 
 def sheet_row(l):
@@ -1478,7 +2148,7 @@ def sheet_pull(leads):
         def f(Lx):
             for x in Lx:
                 if x['channel_id'] in changes: x['status'] = changes[x['channel_id']]
-        mutate(f)
+        mutate(f, changes)
     return ch
 
 def sheet_selftest(leads):
@@ -1550,6 +2220,7 @@ def plan_queries(niches, custom=None, budget=12, tired=True):
     except Exception: pass
     return out
 
+_THINK = threading.Lock()   # 48 channels are fetched at once but scored one after the other: Python does one thing at a time anyway, and the window waits behind one, not behind 48
 class Run:
     def __init__(self, on_event=None):
         self.skips = {}; self._sk_lock = threading.Lock(); self._miss = threading.local(); self._unchecked = set()
@@ -1631,7 +2302,7 @@ class Run:
         def enrich_bg(lead):
             e = enrich(lead)
             if e:
-                lead['email'] = e; self.ev('lead_update', {'channel_id': lead['channel_id'], 'email': e})
+                lead['email'] = e; lead.update(rate(lead)); self.ev('lead_update', {'channel_id': lead['channel_id'], 'email': e, 'score': lead['score'], 'tier': lead['tier'], 'fit': lead.get('fit')})
                 sheet_mark()
         # mode 'both': each search uses the rules of the list its niche came from (your own searches use business rules)
         m_of = (lambda n: 'creators' if n in CREATOR_NICHES else 'business') if mode == 'both' else (lambda n: mode)
@@ -1918,13 +2589,22 @@ class Run:
         except Exception: subs = 0
         lo, hi = self.sub_range(S, cr)
         if subs and not (lo <= subs <= hi): self.skip('outside your subscriber range'); return None
+        cc_ = str(info.get('country') or '').upper()
+        if cc_ and cc_ not in ('N/A', 'NONE') and cc_ not in NATIVE_EN and cc_ not in EN_OK_ABROAD: self.skip(f'based in {cc_} (not a native-English country)'); return None   # known already: no need to spend quota on their videos
         vids = self.videos(cid, 15) or []
-        a = analyze(info, vids, mode, {'creator': cr, 'min_views': S.get('cr_min_views', 0), 'need_money': S.get('cr_need_money', True)} if cr else None)
+        with _THINK: a = analyze(info, vids, mode, {'creator': cr, 'min_views': S.get('cr_min_views', 0), 'need_money': S.get('cr_need_money', True)} if cr else None)
         if a['tier'] == 'EXCLUDED':
+            soft = mode == 'business' and all(x.startswith(('no sponsors or paid', 'under ')) for x in a['excluded'])   # a clinic or a contractor with few views and no sponsor is still a business: their own words decide
+            if soft:
+                with _THINK: lead = lead_from(info, vids, a, mode, niche, q); lead.update(rate(lead, [min(a['score'], 41), 'LOW']))
+                if lead['fit']['k'] == 'biz' and lead['tier'] != 'LOW' and 'no clear proof they sell something' not in lead['fit']['no'] and lead.get('niche') not in SKIP_NICHES and (S.get('min_tier') != 'HIGH' or lead['tier'] == 'HIGH'): return lead
             for x in a['excluded'][:3]: self.skip(x)
             return None
-        if a['tier'] == 'LOW': self.skip('weak fit (score under 42)'); return None
-        if S.get('min_tier') == 'HIGH' and a['tier'] != 'HIGH': self.skip('only "Great" leads wanted (Setup)'); return None
-        lead = lead_from(info, vids, a, mode, niche, q)
+        weak = a['tier'] == 'LOW' and (mode != 'business' or a['score'] < 32)   # a business that can clearly pay gets a second look below
+        if weak: self.skip('weak fit (score under 42)'); return None
+        with _THINK: lead = lead_from(info, vids, a, mode, niche, q); lead.update(rate(lead, [a['score'], a['tier']]))
+        if mode == 'business' and lead['fit']['k'] != 'biz' and lead['tier'] != 'HIGH': self.skip('no business seen (a hobby or creator channel)'); return None   # Ritch, Dec 26: "i just really wanna do business people"
+        if lead['tier'] == 'LOW': self.skip('weak fit (score under 42)'); return None
+        if S.get('min_tier') == 'HIGH' and lead['tier'] != 'HIGH': self.skip('only "Great" leads wanted (Setup)'); return None
         if lead.get('niche') in SKIP_NICHES: self.skip(SKIP_NICHES[lead['niche']]); return None
         return lead

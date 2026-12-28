@@ -7,7 +7,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MASTER = os.path.join(HERE, 'master_prompt.txt')
 CLAUDE_MODEL = 'claude-sonnet-5-6'          # Sonnet, not Opus: lighter on your Pro limits
 OLD_MODEL = 'claude-sonnet-5-5'   # used if this account or an older Claude install doesn't have the new one
-_NOMODEL = r'(?i)issue with the selected model|model[^.\n]{0,60}(not found|not exist|not available|no access|not have access|invalid|unknown)|(invalid|unknown|unrecognized) model|not_found_error[^\n]{0,80}model'
+_NOMODEL = r'(?i)issue with the selected model|model[^.\n]{0,60}(not found|not exist|not available|no access|not have access|invalid|unknown)|(invalid|unknown|unrecognized)[ _]model|not_found_error[^\n]{0,80}model'
 NOFLAGS = 0x08000000 if os.name == 'nt' else 0  # no console window popping up on Windows
 
 PKGS = {'google_auth_oauthlib': 'google-auth-oauthlib', 'googleapiclient': 'google-api-python-client', 'google.oauth2': 'google-auth', 'PIL': 'Pillow', 'youtube_transcript_api': 'youtube-transcript-api'}
@@ -95,7 +95,7 @@ def transcript(video_id, max_chars=3000):
     import sr_research as RS
     if not video_id: return ''
     segs = RS.segments(video_id)
-    if not segs: return None if RS.blocked_for() else ''
+    if not segs: return None if RS.no_reads() else ''
     clean = lambda part: re.sub(r'\s+', ' ', re.sub(r'\[[^\]]{0,30}\]|>>', ' ', ' '.join(x[1] for x in part))).strip()
     end = segs[-1][0] or 1; opening = clean([x for x in segs if x[0] <= 240]); middle = clean([x for x in segs if end * 0.45 <= x[0] <= end * 0.45 + 90])
     return '[opening] ' + opening[:int(max_chars * 0.7)] + (' [middle of the video] ' + middle[:int(max_chars * 0.3)] if middle else '')
@@ -211,8 +211,8 @@ def _seven_data(lead, full=False):
     return d
 def transcripts_text(lead):
     """all 9 transcripts as plain text (not JSON-escaped) for the free-Claude prompt: first 4 minutes word for word + 4 later minutes"""
-    V = (lead.get('research') or {}).get('videos') or []
-    out = [f"TRANSCRIPTS OF ALL {len(V)} VIDEOS (lines stamped [m:ss]; the first 4 minutes word for word, then about a minute at 25%, 45%, 65% and 85% of the video):"]
+    V = [v for v in (lead.get('research') or {}).get('videos') or [] if v.get('transcript') or v.get('excerpt')] or (lead.get('research') or {}).get('videos') or []
+    out = [f"TRANSCRIPTS OF {len(V)} VIDEOS (lines stamped [m:ss]; the first 4 minutes word for word, then about a minute at 25%, 45%, 65% and 85% of the video):"]
     for v in V:
         t = v.get('transcript') or v.get('excerpt') or ''
         head = f"=== {(v.get('group') or '').upper()}: \"{v.get('title')}\" | {v.get('views') or 0:,} views | {_mmss(v.get('dur'))} long | {v.get('published')}"
@@ -277,106 +277,17 @@ def seven_local(lead):
 # ---------- the locked cold email ("winner", Ritch 12 Dec): outreach/best-cold-email.md "FINAL TEMPLATE, LOCKED" ----------
 # Filled from the research's winner fields (sr_research.winner): no AI call here, so it's instant and works with Claude out.
 # A/B: variant B = the same email + a portfolio PS (only when you have a sample link in Setup). No sign-off: your Gmail signature closes it.
-WINNER_ASK = 'Want to see what I mean?'   # Josh style (Ritch 13 Dec): hint at the fix, no pitch; "another creator" moved to the reply after they say yes
-WINNER_FIX = 'and I think one small change to the first 20 seconds could bring that pull back.'
-_DIFF = {'hook': 'it takes longer to get going', 'pacing': 'it moves differently', 'personality': 'it opens differently', 'repetition': 'it circles back more',
-         'payoff': 'it holds the payoff back longer'}
-WINNER_PULL = 'I pulled it into my timeline and have an idea to bring that back:'
-STRENGTH_PULL = 'I pulled your latest one into my timeline and have an idea to make the first 20 seconds even tighter:'
-STRENGTH_ASK = 'I\'m editing for another creator right now but have space for one more. Want me to send it? Just reply "sure". If not, no worries.'
-def views_words(x):
-    """57.4 -> 'over 50x your usual views': a person rounds, a spreadsheet doesn't"""
-    try: x = float(x or 0)
-    except Exception: x = 0
-    if x >= 10: return f'over {int(x // 10 * 10)}x your usual views'
-    if x >= 3: return f'about {int(round(x))}x your usual views'
-    if x >= 2: return 'way more views than usual'
-    return ''
-_IRR = {'be': 'is', 'are': 'is', "aren't": "isn't", 'have': 'has', 'do': 'does', 'go': 'goes', 'say': 'says'}
-_ADV = {'always', 'never', 'often', 'just', 'also', 'still', 'really', 'actually', 'even', 'usually', 'almost', 'clearly', 'straight', 'instantly'}
-_LYV = {'rely', 'apply', 'reply', 'supply', 'imply', 'multiply', 'fly', 'comply'}
+WINNER_ASK = 'Want me to send you a 20 second version?'
+EASY_NO = "If it's not for you, just say so and I'll leave it there."   # a clear no is kept for good: sr_boost.said_no
+SIGN = 'Ritch\nVideo editor'   # plain text, no link: Ritch uses no Gmail signature (26 Dec)
+WINNER_END = WINNER_ASK + '\n\nJust reply "sure". ' + EASY_NO + '\n\n' + SIGN
+# Josh style (Ritch 13 Dec): hint at the fix, no pitch; "another creator" moved to the reply after they say yes
 # only these are conjugated after "and": 'mix humor and history' must not become 'histories'
-_VERBS = set("""add admit animate answer ask back balance blend break bring build call capture carry catch celebrate change chat check choose close combine come compare connect cook cover crack create cut deliver demonstrate describe
-dive do draw drive drop earn end engage entertain escalate explain explore express feel fill film find finish fix focus follow frame get give go grab guide have hit hold hook include introduce invite involve joke jump keep
-kick land laugh launch lay lead lean leave let list look make mix move name narrate open paint pick play point pose prove pull push put raise react read reveal ride roll run say see sell send set share shift show sit solve speak spell
-stack start state stay stick stop string sum switch defend pay tease stack hint hide offer promise rewind dig flip nail return present remind repeat respond spend spot skip strip suggest swap tackle unpack unfold visit watch welcome wonder deepen escalate recap recreate replace take talk teach tease tell test throw tie trace trim try turn use walk warn weave win work wrap write""".split())
-_ADJ = {'clear', 'great', 'good', 'strong', 'calm', 'honest', 'nice', 'amazing', 'perfect', 'raw', 'tight', 'warm', 'beautiful', 'excellent', 'solid', 'natural', 'real', 'genuine', 'simple', 'fast', 'quick', 'quiet', 'fantastic', 'incredible', 'brilliant', 'smart', 'clever', 'dry', 'instant', 'immediate', 'crisp', 'sharp', 'smooth', 'steady', 'relatable', 'funny', 'bold', 'vivid', 'constant', 'specific',
-        'high', 'low', 'deadpan', 'personal', 'short', 'punchy', 'dramatic', 'emotional', 'visual', 'playful', 'casual', 'friendly', 'confident', 'cinematic', 'detailed', 'practical', 'unique', 'consistent', 'tense', 'long', 'rich'}
-_ADJ_RX = re.compile(r'-(?:driven|paced|based|focused|led|heavy|filled|packed|style|energy)$|(?:ful|ous)$')   # curiosity-driven, fast-paced, suspenseful
-_MASS = {'storytelling', 'pacing', 'energy', 'editing', 'humor', 'humour', 'audio', 'music', 'advice', 'footage', 'momentum', 'tension', 'suspense', 'honesty', 'curiosity', 'detail', 'sound', 'narration', 'delivery', 'lighting', 'camerawork', 'emotion', 'personality', 'charm', 'proof'}
-_PAST = {'had', 'made', 'was', 'were', 'did', 'got', 'kept', 'went', 'took', 'gave', 'felt', 'said', 'told', 'held', 'drew', 'threw', 'brought', 'caught', 'built', 'began', 'came', 'ran', 'won', 'left', 'showed', 'found', 'knew', 'led', 'met', 'stuck', 'can', 'could', 'will', 'would', 'should', 'may', 'might', 'must'}
-def third_person(vp):
-    """'jump straight to the next drill' -> 'jumps straight ...' (Ritch's tone: 'Your 5AM routine video jumps straight from one exercise to the next')"""
-    def conj(w):
-        lw = w.lower()
-        if lw in _IRR: return _IRR[lw]
-        if lw in _PAST or lw.endswith('ed') and lw not in ('need', 'feed', 'speed', 'proceed', 'succeed', 'exceed', 'embed', 'shed', 'bleed', 'seed', 'heed'): return w   # 'made me laugh'
-        if lw in ('is', 'has', 'does') or (re.search(r'[^s]s$', lw) and lw != 'focus'): return w   # already 'shows'
-        if re.search(r'(s|sh|ch|x|z|(?<!dem)(?<!vide)o)$', lw): return w + 'es'
-        if re.search(r'[^aeiou]y$', lw): return w[:-1] + 'ies'
-        return w + 's'
-    def ing(w):
-        if w.endswith('ie'): return w[:-2] + 'ying'
-        if w.endswith('e') and not w.endswith(('ee', 'ye', 'oe')) and w != 'be': return w[:-1] + 'ing'
-        return w + (w[-1] if re.fullmatch(r'[^aeiou]*[aeiou][^aeiouwxy]|begin|admit', w) else '') + 'ing'
-    ws = str(vp or '').strip(' .!,;:').split()
-    if not ws: return ''
-    w0 = ws[0].lower()   # not a verb: "the way you explain things", "your calm voice", "great storytelling"
-    adj = lambda w: w in _ADJ or bool(_ADJ_RX.search(w))
-    if w0 == 'your' and any(w.lower() in _VERBS for w in ws[2:-1]): return 'works because ' + ' '.join([w0] + ws[1:])   # 'your honest reactions make it feel live'
-    if w0 in ('the', 'your', 'how'): return 'works because of ' + ' '.join([w0] + ws[1:])
-    if w0 in ('a', 'an'): return 'has ' + ' '.join([w0] + ws[1:])
-    if adj(w0) and len(ws) == 1: return 'is ' + w0
-    if w0 in _MASS and w0 not in ('detail', 'sound', 'proof'): return 'has ' + ' '.join([w0] + ws[1:])
-    if adj(w0) and ws[1].lower() not in ('up', 'out', 'the', 'away', 'and'):
-        k = 1
-        while k < len(ws) - 1 and adj(ws[k].lower()): k += 1
-        n0 = ws[k].lower().strip(',.'); return 'has ' + ('' if n0 in _MASS or n0.endswith('s') else 'an ' if w0[0] in 'aeiou' or w0 == 'honest' else 'a ') + ' '.join([w0] + ws[1:])
-    if len(ws[0]) > 1 and ws[0][1:].islower(): ws[0] = ws[0][0].lower() + ws[0][1:]
-    if ws[0] in ("don't", 'don\u2019t'): return "doesn't " + ' '.join(ws[1:])
-    if ws[0] == 'do' and ws[1:2] == ['not']: return 'does ' + ' '.join(ws[1:])
-    k = 0   # 'always start with ...' -> 'always starts with ...': the verb comes after the adverb
-    while k < len(ws) - 1 and (ws[k] in _ADV or (ws[k].endswith('ly') and ws[k] not in _LYV)): k += 1
-    if ws[k].endswith('ing') and ws[k] not in ('bring', 'sing', 'string', 'swing', 'ring', 'fling', 'cling'): return 'is great at ' + ' '.join(ws)
-    if re.search(r'(?i)\b(each other|yourself|yourselves)\b', ' '.join(ws)) and k == 0 and ws[0].lower() in _VERBS | {'poke'} and not re.search(r' (?:and|then) ', ' '.join(ws)):   # a video can't "joke with each other": the people do
-        return 'has you ' + ' '.join([ing(ws[0].lower())] + ws[1:])
-    ws[k] = conj(ws[k])
-    for i in range(k + 1, len(ws) - 1):
-        if (ws[i] == 'and' and ws[i + 1] in _VERBS and (i + 2 < len(ws))) or (ws[i] == 'then' and (ws[i + 1] in _VERBS or ws[i + 1] in ('rewind', 'reset', 'zoom', 'slow', 'follow', 'land'))): ws[i + 1] = conj(ws[i + 1])
-        elif ws[i].endswith(',') and ws[i + 1] in _VERBS and i + 2 < len(ws) and ws[i + 2] != 'and' and not ws[i + 1].endswith(',') and re.search(r' (?:and|then) ', ' ' + ' '.join(ws[i + 2:])): ws[i + 1] = conj(ws[i + 1])   # 'state the stakes, stack reasons and close on a twist'
-    return ' '.join(ws)
-_LOUD = set("""a i the this that these my our your you we me us not no never ever always only all every one two first last best worst most more less new old big huge tiny real true free full fast slow easy hard cheap rich poor broke
-hour hours day days week weeks month year years night today now live home house car food game war life work world money truth secret crazy insane wild epic quit stop start dont don try tried made make buy sell build built need want love hate
-how why what when where who and or but for from with without in on at to of up out down off over under again back alone wrong right finally exactly must can cant will wont did does is are was were be been good bad great super very so too just it its if""".split())
-def say_topic(t, title=''):
-    """'quitting kdp video' -> 'quitting KDP': no doubled 'video' / 'your', acronyms written the way their title writes them"""
-    t = re.sub(r'(?i)^(your|the|a|an|their|my|our)\s+', '', re.sub(r'\s+', ' ', str(t or '')).strip()); t = re.sub(r'(?i)\s+videos?$', '', t)
-    tw = re.findall(r"[A-Za-z0-9]+", str(title or '')); caps = [w for w in tw if len(w) > 1 and w.isupper() and re.search('[A-Z]', w)]
-    t = re.sub(r'[A-Za-z]+', lambda x: _PROPER.get(x.group(0), x.group(0)), t)   # 'learning english' -> 'learning English'
-    if len(caps) * 2 >= max(1, sum(1 for w in tw if len(w) > 1)): return t   # a shouted title says nothing about acronyms
-    m = {w.lower(): w for w in caps if len(w) <= 5 and w.lower() not in _LOUD}   # "24 HOURS in the Woods": loud, not an acronym
-    return re.sub(r"[A-Za-z0-9]+", lambda x: m.get(x.group(0).lower(), x.group(0)), t)
-_PROPER = {w.lower(): w for w in ('English Spanish French German Italian Portuguese Japanese Chinese Korean Russian Arabic Hindi Dutch American British European Asian African Alaska America Japan China Korea India Europe Africa Australia Canada Mexico Brazil '
-    'Philippines Thailand Vietnam Bali Paris London Tokyo Rome Italy Spain France Germany Greece Egypt Texas Florida California Christmas Halloween NVIDIA AMD YouTube TikTok Instagram Facebook Google Amazon iPhone iPad MacBook Photoshop Minecraft Roblox Fortnite Pokemon Netflix Disney ChatGPT').split()}
 def called(n):
     """the name the way a person writes it: a name typed 'marcus' or shown as 'MARCUS' is 'Hey Marcus'. AJ, KSI and McKay stay"""
     n = re.sub(r'\s+', ' ', str(n or '')).strip()
     if n.islower(): return re.sub(r"(?<![\w'\u2019])[^\W\d_]\w*", lambda m: m.group(0) if m.group(0) == 'and' else m.group(0).capitalize(), n)
     return re.sub(r'[^\W\d_]{4,}', lambda m: m.group(0).capitalize(), n) if n.isupper() else n
-def winner_para(W):
-    """Josh style (Ritch 13 Dec): praise what their hit does, say the newest is different, hint at one small fix. No numbers, no titles over and over"""
-    import sr_research as RS
-    pt = say_topic(W.get('popular_topic'), W.get('popular_title'))
-    if pt and re.match(r"(?i)(how(?! to\b)|why|what|when|where|who|i|i'm|we|is|are|can|do|does|did|if|should|would|could|was|were|will(?= (?:you|i|we|it|this|they|the)\b))\b", pt): pt, W = '', dict(W, popular_title=W.get('popular_title') or pt)   # a sentence, not a topic: "Your How I quit my job video"
-    if pt and re.search(r"(?i)\b(my|your|our)\b", pt) and W.get('popular_title'): pt = ''   # "Your reacting to your worst swings video"
-    hit = f'Your {pt} video' if pt else f'Your video "{body_title(W.get("popular_title"))}"'
-    if W.get('mode') == 'strength':
-        return f"{hit} {third_person(W.get('strength') or 'get to the point fast')}" + (", and your latest one does the same, so the foundation is already strong." if W.get('same') else ", so the foundation is already strong.") + \
-            " I think one small change to the first 20 seconds of the latest one could make it even tighter."
-    if W.get('mode') == 'single':
-        return "Your newest one is solid, but it takes a while to get going, and I think one small change to the first 20 seconds could fix that."
-    st = RS.clean_strength(re.sub(r"^(you|they|he|she)\s+", '', str(W.get('strength') or ''), flags=re.I)) or 'get into it'
-    return f"{hit} {third_person(st)}. Your newest one is solid, but {_DIFF.get(W.get('leverage') or '', 'it opens differently')}, {WINNER_FIX}"
 
 def _subj_title(t):
     t0 = re.sub(r'\s+', ' ', str(t or '')).strip(); t = body_title(t0)
@@ -391,10 +302,8 @@ def portfolio_link(lead):
         return r.get('url') or ''
     except Exception: return ''
 def ab_variant(lead):
-    """A = the winner, B = winner + portfolio PS. Half the leads each (fixed per channel), B only when there is a link to show"""
-    if C.load_settings().get('ab_test', True) is False or not portfolio_link(lead): return 'A'
-    import hashlib
-    return 'B' if int(hashlib.md5(str(lead.get('channel_id') or '').encode()).hexdigest(), 16) % 2 else 'A'
+    """one email for everyone (Ritch 26 Dec). The old version B had a portfolio link and is gone; a new B goes here when Ritch picks one"""
+    return 'A'
 def body_title(t):
     """a title short enough to read in an email: cut at | - ( [, drop hashtags and emojis, max ~60 chars at a word"""
     import html as _h
@@ -425,39 +334,17 @@ def shorten_titles(lead, text, subject=False):
         for a, b in (('"', '"'), ('\u201c', '\u201d')): text = text.replace(a + full + b, a + short + b)
     return text
 def winner_fields(lead):
-    if (lead.get('note_w') or {}).get('mode') == 'note': return lead['note_w']   # this lead's email was written from what Ritch noticed
+    if (lead.get('note_w') or {}).get('mode') in ('note', 'point'): return lead['note_w']   # this lead's email was written from what Ritch noticed
     return ((lead.get('research') or {}).get('brief') or {}).get('winner') or {}
-WINNER_SUBJECTS = ['Saw something in your latest upload', 'Noticed something in your latest upload', 'Something I saw in your newest video', 'Quick thought on your latest upload']
-_VARY = [('is solid, but', ['is solid, but', 'is really good, but', 'is strong too, but']),
-         ('I think one small change', ['I think one small change', 'I think one small tweak', "I've got a feeling one small change"]),
-         ('Just watched your newest one, and', ['Just watched your newest one, and', 'I was just watching your newest one, and', 'Just got through your newest one, and']),
-         ('make it hit even harder', ['make it hit even harder', 'make it land even better', 'make it even stronger'])]
-def _vpick(lead, salt, n):
-    import hashlib
-    return int(hashlib.md5((salt + str((lead or {}).get('channel_id') or '')).encode()).hexdigest(), 16) % n
-def vary(lead, body):
-    """same email, same meaning, a few words different per channel: 30 identical emails a day look like a mass mailing to Gmail. Fixed per channel"""
-    alone = body.startswith('Your newest one')   # nothing was praised before it, so not "strong too"
-    for a, ways in _VARY: body = body.replace(a, ways[_vpick(lead, a, len(ways))].replace(' too,', ',' if alone else ' too,'), 1)
-    return body
-def winner_subjects(lead):
-    """this channel's subject first, the others behind "another" """
-    k = _vpick(lead, 'subject', len(WINNER_SUBJECTS)); return WINNER_SUBJECTS[k:] + WINNER_SUBJECTS[:k]
 def winner_email(lead, variant=None):
     W = winner_fields(lead)
-    if not W or W.get('skip'): return None
-    n = called(lead.get('first_name')); R0 = W['recent_title']; v = variant or ab_variant(lead)
-    body = f"Hey {n or 'there'},\n\n{vary(lead, winner_para(W))}\n\n[IMAGE]\n\n{WINNER_ASK}"
-    link = portfolio_link(lead) if v == 'B' else ''
-    if link: body += f"\n\nPS. Portfolio: {link}"
-    else: v = 'A'
-    return {'subject': winner_subjects(lead)[0], 'body': body, 'variant': v}
-def _fit(t, n):
-    t = body_title(t)
-    return t if len(t) <= n else (t[:n].rsplit(' ', 1)[0].rstrip(' -.,:|') or t[:n])
-def winner_subject(W):
-    """Josh style: curiosity about them, under 45 characters"""
-    return 'Saw something in your latest upload'
+    if not W or W.get('skip') or W.get('mode') != 'point': return None
+    n = called(lead.get('first_name'))
+    body = f"Hey {n or 'there'},\n\nI really like {W['like']}. But it only comes up {W['when']} in, so {W['people']} might leave before then.\n\n[IMAGE]\n\nI'd open with it. {WINNER_END}"
+    return {'subject': point_subject(W), 'body': body, 'variant': variant or ab_variant(lead)}
+def point_subject(W):
+    s = f"The best part of your {W.get('topic')} video"
+    return s if W.get('topic') and len(s) <= 54 else 'The best part of your video'
 
 def winner_check(lead):
     """the two places to check in 60 seconds before sending: the hit at X and their latest at Y"""
@@ -465,10 +352,10 @@ def winner_check(lead):
     if not W or W.get('skip'): return {}
     u = lambda i, t: f"https://www.youtube.com/watch?v={i}" + (f'&t={t}s' if t else '')
     return {'claim': {'video': W['recent_title'], 'video_id': W['recent_id'], 'seconds': W.get('y') or 0, 'time': _mmss(W['y']) if W.get('y') is not None else 'start',
-                      'what': 'where it shows up in their newest' if W.get('y') is not None else 'their newest: ' + (W.get('strength') or W.get('recent_change') or ''), 'url': u(W['recent_id'], W.get('y'))},
+                      'what': f"watch this minute: do you like {W['like']}?" if W.get('mode') == 'point' else 'where it shows up in their newest' if W.get('y') is not None else 'their newest: ' + (W.get('strength') or W.get('recent_change') or ''), 'url': u(W['recent_id'], W.get('y'))},
             'claim2': {} if not W.get('popular_id') else {'video': W['popular_title'], 'video_id': W['popular_id'], 'seconds': W.get('x') or 0, 'time': _mmss(W['x']) if W.get('x') is not None else 'start',
                        'what': 'the hit: ' + W.get('strength', ''), 'url': u(W['popular_id'], W.get('x'))},
-            'spots': [], 'observation': W.get('paragraph', ''), 'trial_fix': trial_plan(W), 'why': W.get('why', '')}
+            'spots': [], 'observation': W.get('paragraph', ''), 'trial_fix': trial_plan(W), 'why': W.get('why', ''), 'heard': W.get('heard') or 0}
 def trial_plan(W):
     """Trial plan on the lead: what the 20 s re-cut does and the exact line it uses in their newest video (Ritch: never promise what I can't edit)"""
     fx = str(W.get('trial_fix') or ''); tl = W.get('trial_line') or {}
@@ -499,116 +386,47 @@ def parse_answer(text):
     return {'subject': subj.strip('"\'') if subj.count('"') == 2 and subj.startswith('"') and subj.endswith('"') else subj, 'body': body, 'check_text': g('CHECK IT'), 'trial_fix': (g('TRIAL FIX') + (' · Trial plan: ' + g('TRIAL LINE') if g('TRIAL LINE') else '')).strip()}
 def winner_paste_prompt(lead):
     n = called(lead.get('first_name'))
-    return ("Write a cold email for me. I'm Ritch, a long-form YouTube video editor. Below is research on a creator's channel: their 3 newest, 3 most popular and 3 oldest videos, "
-            "with YouTube's numbers and timed captions.\n\nSTEP 1: score all 5 strengths, in this order: hook speed, pacing, personality, repetition, payoff. For each, count how many of the 3 popular videos show it and how many of the 3 newest lack it or show it late. "
-            "Use the first that shows in at least 2 of the 3 popular videos and is missing or late in at least 2 of the 3 newest.\n"
-            "EDITABLE ONLY: never pick an angle you can't show in a 20 second re-cut of the newest video. It needs real material in that video's transcript: a line to move to the open (hook, personality, stance), a talking stretch to tighten (pacing), the repeated takes (repetition), or a payoff moment to tease (payoff). If it isn't there, move on to the next angle.\n"
-            "STEP 2: write it in this shape (3 sentences, hint at the fix, never explain it, no numbers, no pitch):\n\n"
-            "Subject: Saw something in your latest upload\n\nHey " + (n or 'there') + ",\n\n"
-            "Your {POPULAR_TOPIC} video {WHAT IT DOES, e.g. grabs people right away with a bold stance}. Your newest one is solid, but {HOW IT DIFFERS, in a few words, e.g. it opens differently}, " + WINNER_FIX + "\n\n[IMAGE]\n\n" + WINNER_ASK + "\n\n"
-            "If no angle passes but the newest video takes a while to get going: 'Your newest one is solid, but it takes a while to get going, and I think one small change to the first 20 seconds could fix that.' "
-            "If that doesn't hold either, don't skip: 'Your {POPULAR_TOPIC} video {THE STRENGTH IT REALLY HAS}, and your latest one does the same, so the foundation is already strong. I think one small change to the first 20 seconds of the latest one could make it even tighter.' "
-            "(drop 'and your latest one does the same' unless it's true). Reply SKIP only if you couldn't read the captions at all.\n"
-            "Rules: name the popular video by its topic in 2-4 plain words (e.g. 'your quitting KDP video'), never its full title. No links, no price, no sign-off (my Gmail signature closes it), no em-dashes, only facts from the data.\n\n"
+    return ("Write a cold email for me. I'm Ritch, a YouTube video editor. Below are the timed captions of this channel's 3 newest videos.\n\n"
+            "Find the most useful or surprising point they make in one of the 3 newest videos that only comes between 0:45 and 5:00. It must not be said, promised or matched by something just as strong in the first 45 seconds, and it can't be a sponsor, an ad for their own product or a list of what's coming. Skip a video that has far more views than their usual ones.\n\n"
+            "Then fill in this email. Change only the blanks:\n\nSubject: The best part of your {TOPIC, 1-3 words} video\n\nHey " + (n or 'there') + ",\n\n"
+            "I really like {THEIR POINT in plain words, starting with 'your point that' or 'how you', max 20 words}. But it only comes up {WHEN, rounded and in words: about a minute and a half} in, so {WHO WOULD PAY THEM: people who'd hire you} might leave before then.\n\n[IMAGE]\n\nI'd open with it. " + WINNER_END + "\n\n"
+            "Rules: only what they really say in the captions, who would pay them only from what they really sell. No m:ss times in the email, no links, no em-dashes. If no video has a point like that, reply SKIP and why.\n\n"
             "RESEARCH DATA:\n" + json.dumps(_seven_data(lead), ensure_ascii=False, indent=1) + "\n\n" + transcripts_text(lead) +
-            "\n\nAfter the email, add: CHECK IT: the popular video + m:ss and the recent video + m:ss where I can verify it. TRIAL FIX: what the 20 second re-cut of the recent video's opening should do. TRIAL LINE: m:ss + the exact words from the newest video's transcript that the re-cut uses.")
+            "\n\nAfter the email, add: CHECK IT: the video + the exact m:ss where they first say it. TRIAL FIX: what a 20 second version should do. TRIAL LINE: m:ss + their exact words.")
 # ---------- "one line" email (Ritch 22 Dec): he watches 30 seconds and types what he noticed; the email is written around it. Works while YouTube blocks captions ----------
-def spoken_time(t):
-    """'until 0:20' -> 'until about 20 seconds in': no m:ss in an email"""
-    def f(m):
-        p = [int(x) for x in m.group(0).split(':')]; s = p[0] * 60 + p[1] if len(p) == 2 else p[0] * 3600 + p[1] * 60 + p[2]
-        if s == 0: return 'the start'
-        if s < 60: return f'about {s} seconds in'
-        if s < 75: return 'about a minute in'
-        if s < 105: return 'about a minute and a half in'
-        n = int(s / 60 + 0.5); return f"about {n} minutes in"
-    t = re.sub(r'\b\d{1,2}(?::\d{2}){1,2}\b(?:\s+in\b)?', f, t)
-    return re.sub(r'\b(about|around|like|at) about\b', 'about', t)
 def note_seconds(t):
     m = re.search(r'\b(\d{1,2}(?::\d{2}){1,2})\b', t or '')
     if m:
         p = [int(x) for x in m.group(1).split(':')]; return p[0] * 60 + p[1] if len(p) == 2 else p[0] * 3600 + p[1] * 60 + p[2]
     m = re.search(r'\b(\d{1,3})\s*(?:s|sec|secs|seconds?)\b', t or '', re.I)
     return int(m.group(1)) if m else None
-_NOTE_WAYS = [   # no AI: common notes said as a sentence to them ({t} = when)
- (r'^(?!.*\b(?:great|good|nice|strong|love\w*|solid|fast)\s+(?:intro|start|hook|opening|beginning)\b)(?!.*\b(?:sponsor|ad read|better|instead)\b)(?=.*\b(intro|start|hook|opening|beginning)\b)(?=.*(slow|long|drag|weak|late|bor|takes|too much|\bsec|\d:\d\d))', None),
- (r'^no (hook|intro)\b|(hello|greeting|welcom\w*).{0,30}(sec|min|long|\d)|(talks?|talking) about (the|his|her|their) channel', None),
- (r'captions?.{0,25}(sync|off|late|early|behind)|(sync|behind).{0,20}(captions?|subtitles?)', 'the captions run a little out of sync{t}'),
- (r'(text|captions?|subtitles?|titles? on).{0,30}(hard|small|read|tiny)', 'the text on screen is a little hard to read{t}'),
- (r'transition', 'the transitions pull a bit of attention away from you{t}'),
- (r'\bzoom', 'the zooms pull a bit of attention away from you{t}'),
- (r'logo|title card|intro animation', 'the logo plays before you get into it'),
- (r'(sponsor|\bad\b|ad read).{0,25}(early|soon|\d)', 'the sponsor part comes in pretty early'),
- (r'volume|(audio|sound) (jumps|levels?)|(quiet|loud) (and|then) (quiet|loud)', 'the volume goes up and down a little{t}'),
- (r'jump cuts?|(rough|choppy|harsh|too many|many) cuts?|cuts? (feel|are|is) (rough|choppy|harsh|fast)|too choppy', 'some of the cuts feel a little rough{t}'),
- (r'(talks?|speaks?|goes|too) (too |so |really )?(fast|quick)', "it moves really fast, so a few points don't get time to land{t}"),
- (r'(payoff|best part|good part).{0,30}(end|late|minutes?|\d)', 'the best part comes pretty late'),
- (r'colou?rs?\b.{0,20}(flat|dull|off|washed)', 'the colors look a little flat{t}'),
- (r'dead air|silen|long pause|awkward pause|\bgaps?\b', 'there are a few quiet gaps{t}'),
- (r'repeat|repetiti|says? .{0,20}(twice|again)', 'a few points come up more than once{t}'),
- (r'music.{0,25}(loud|cover|over)|loud music|(hear|hard).{0,25}music', 'the music sits a little loud over your voice{t}'),
- (r'\becho|reverb|hollow', 'your voice has a bit of echo{t}'),
- (r'\bum+s?\b|\buh+s?\b|filler', 'there are quite a few filler words{t}'),
- (r'b[- ]?roll|same (shot|angle)|static|no visuals|visuals', 'it stays on the same shot for quite a while{t}'),
- (r'ramb|talks? too|too much talk|off[- ]topic|tangent', 'it takes a few detours before getting to the point{t}'),
- (r'(?=.*\b(middle|halfway)\b)(?=.*(slow|drag|bor|long))', 'the pace slows down a little in the middle'),
- (r'slow|drag|pac(e|ing)|bor(ing|ed)|\b(no|few|needs?|more) (more )?cuts?\b', 'the pace slows down a little{t}'),
-]
-_NOTE_NOT_EDIT = re.compile(r'(?i)\bthumbnails?\b|\btitle\b|\bcamera\b(?!.*(cut|angle|shak))|\blighting\b|\bhair|\bshirt|\bbackground\b|\baccent\b')
-_NOTE_RUDE = re.compile(r'(?i)\b(he|she|they|their|his|her|bad|ugly|terrible|awful|annoying|sucks?|cringe|boring|stupid)\b')
-def _note_middle(note):
-    """the note as a sentence, without AI. '' when it can't be said nicely to them as typed"""
-    n = re.sub(r'\s+', ' ', note).strip().rstrip('.!,; '); s = note_seconds(note)
-    n1 = re.sub(r'\b(\d{1,2}:\d{2})\s*(?:-|\u2013|to|until|till)\s*\d{1,2}:\d{2}\b', r'\1', n)
-    praise = re.search(r'(?i)\b(love|loved|like|liked|great|nice|good|amazing|awesome|best|enjoyed)\b', n) and not re.search(r"(?i)\b(but|too|slow\w*|drag\w*|loud|long|not|no|don'?t|needs?)\b", n)
-    opening = bool(re.search(r'(?i)\b(intro|start|starts|open|opens|opening|hook|beginning|first)\b', n)) if s is None or re.search(r'(?i)\bintro|\bhook', n) else s <= 60
-    fin = lambda o: 'I think one small change ' + ('to the first 20 seconds ' if o else 'to that part ' if s is not None else '') + 'could make it hit even harder.'
-    own = lambda: f"Just watched your newest one, and I noticed {spoken_time(n1[0].lower() + n1[1:] if n1[0] != 'I' else n1)}. {fin(opening)}"
-    if len(n.split()) >= 6 and re.search(r'(?i)\byour?\b', n) and not _NOTE_RUDE.search(n): return own()   # already said to them
-    if praise:
-        if not re.match(r'(?i)i (really )?(love|like|enjoy)', n): return ''
-        return f"Just watched your newest one, and I{spoken_time(re.sub(r'(?i)^i', '', n1))}. I think one small change to the first 20 seconds could make it hit even harder."
-    for rx, say in _NOTE_WAYS:
-        if not re.search(rx, n, re.I | re.S): continue
-        if say is None: x = f"it takes about {s if s < 60 else 'a minute' if s < 75 else 'a minute and a half' if s < 105 else str(int(s / 60 + 0.5)) + ' minutes'}{' seconds' if s < 60 else ''} to really get going" if s and s >= 5 else 'it takes a little while to get going'; opening = True
-        else:
-            if 'middle' in say: opening = False
-            x = say.format(t='' if s is None else ' ' + (spoken_time(f'{s // 60}:{s % 60:02d}') if s else 'right at the start'))
-        return f"Just watched your newest one, and I noticed {x}. {fin(opening)}"
-    return own() if len(n.split()) >= 5 and re.search(r"(?i)\byour?\b|\bit\b", n) and not _NOTE_RUDE.search(n) else ''
-def _note_ok(b, note, lead):
-    """Claude only words Ritch's note: no number, time, link, question or pitch that he didn't type"""
-    src = (spoken_time(note) + ' ' + note + ' ' + str((lead.get('latest_video') or {}).get('title') or '')).lower()
-    if not b or not 8 <= len(b.split()) <= 65 or '?' in b or re.search(r'https?://|\b\d{1,2}:\d{2}\b|\[', b): return False
-    if any(d not in src and d != '20' for d in re.findall(r'\d+', b)): return False
-    return not re.search(r"(?i)\b(i'?m an? (video )?editor|i edit\b|hire|per video|free (edit|sample|trial))\b", b)
-def note_email(lead, note):
-    note = re.sub(r'\s+', ' ', str(note or '')).strip()[:300]; lv = lead.get('latest_video') or {}
-    mid, eng, warn, fx, more = '', 'template', '', '', ''
-    if _NOTE_NOT_EDIT.search(note) and len(note.split()) < 7: return {'error': "An edit can't change that, so the email couldn't promise anything. Type something about the intro, pacing, cuts, sound or visuals"}
+def point_note(lead, note, at):
+    """Ritch watched their newest video and types the best point plus when it comes: the main email is filled in with that. Claude only words it; without Claude it goes in as typed"""
+    import sr_research as RS
+    note = re.sub(r'\s+', ' ', str(note or '')).strip()[:300].rstrip('.!'); lv = lead.get('latest_video') or {}; sec = note_seconds(str(at or '')) if re.search(r'[:a-z]', str(at or ''), re.I) else None
+    if sec is None: sec = note_seconds(note)
+    if sec is None: return {'error': 'Type when they say it too, like 1:30'}
+    note = re.sub(r'(?i)[\s,]*\b(?:at|around|about|until)?\s*\d{1,2}(?::\d{2}){1,2}\b', '', note).strip(' ,')
+    if len(note.split()) < 3: return {'error': 'Type the point they make in a few words, like "you can\'t sell to an audience you don\'t have"'}
+    if sec < RS.EARLIEST: return {'error': f"{_mmss(sec)} is early already, so \"it only comes up\" wouldn't be true. Pick a good point that comes after 0:45"}
+    eng, warn, d = 'template', '', {}
     try:
-        raw, eng = ask_ai("Ritch, a long-form YouTube video editor, just watched a creator's newest video and typed one thing they noticed. Write the middle of a short cold email around exactly that.\n"
-            "- 2 short sentences, max 45 words together. Warm, casual, like a person who watched it.\n"
-            "- Sentence 1: what was noticed, said kindly, addressed to 'you/your', about 'your newest one' or the video's topic in 2-4 words. If the note praises something, praise it.\n"
-            "- Last sentence: 'I think one small change to the first 20 seconds could ...' (or 'to that part' when the note isn't about the opening). Hint, never explain the fix.\n"
-            "- Use ONLY the note and the title. Never add a detail, number, feeling of viewers or moment that isn't in the note. Say times in words ('about 20 seconds'), never m:ss.\n"
-            "- No greeting, no question, no pitch, no links, no em-dashes, never say you are an editor. Turn blunt words into kind ones: 'boring' is 'the pace slows down a little', never an insult.\n"
-            "- The note may be shorthand or say he/she/they: you still talk TO the creator.\n"
-            "- If the note is too vague to point at anything ('it was ok'), or an edit can't change it (thumbnail, camera, looks, topic), don't write: reply {\"more\": \"what to look for instead, max 14 words, said to Ritch\"}.\n\n"
-            "VIDEO TITLE: " + json.dumps(lv.get('title') or '', ensure_ascii=False) + "\nNOTE: " + json.dumps(note, ensure_ascii=False) +
-            '\n\nReply ONLY with JSON: {"body": "", "fix": "what a 20 second re-cut would do about it, max 12 words"}', timeout=90)
-        d = json.loads(re.search(r'\{.*\}', raw, re.S).group(0)); more = str(d.get('more') or '').strip()[:140] if not d.get('body') else ''; mid = fix(re.sub(r'\s+', ' ', str(d.get('body') or '')).strip()); fx = str(d.get('fix') or '').strip()[:140]
-        if more: return {'error': 'That note is too thin for an email. ' + more}
-        if not _note_ok(mid, note, lead): mid = ''; warn = "Claude's wording added something you didn't say, so this is the plain version"
-    except Exception as e: warn = str(e)[:160]
-    if not mid:
-        mid = _note_middle(note); eng = 'template'
-        if not mid: return {'error': 'Claude is not available to word that. Type it the way you would say it to them, like "your intro takes 20 seconds to get going"'}
-    n = called(lead.get('first_name')); subj = winner_subjects(lead)[0]; mid = vary(lead, mid) if eng == 'template' else mid; body = f"Hey {n or 'there'},\n\n{mid}\n\n[IMAGE]\n\n{WINNER_ASK}"
-    W = {'mode': 'note', 'from': 'ritch', 'leverage': 'your note', 'strength': '', 'x': None, 'y': note_seconds(note), 'recent_title': lv.get('title') or '', 'recent_id': lv.get('video_id') or '', 'recent_change': note,
-         'popular_title': '', 'popular_id': '', 'popular_views_x': None, 'trial_line': None, 'trial_fix': fx or 'fix what you noticed: ' + note, 'paragraph': '', 'evidence': '', 'why': 'Written from what you noticed: ' + note}
-    L2 = dict(lead, note_w=W)
-    return {'subject': subj, 'subjects': winner_subjects(lead), 'body': body, 'engine': eng, 'warning': warn, 'style': 'winner', 'note_w': W, 'sources': [], 'check': winner_check(L2), 'issues': check(subj, body, lead, 'winner')}
+        raw, eng = ask_ai("Ritch, a video editor, watched a YouTube video and noted the best point the person makes. Fill 3 blanks of this email: \"I really like {like}. But it only comes up later, so {people} might leave before then.\"\n"
+            "- like: Ritch's note, in plain words, max 20 words, starting with 'your point that', 'how you' or 'your idea of'. Add nothing that isn't in the note.\n- short: the note in 2-5 words that read after 'that point about'.\n- topic: what the video is about in 1-3 words that read in 'your ___ video', lowercase except names.\n"
+            "- people: who would pay this channel, max 7 words, a kind of person + who'd (e.g. \"people who'd hire you\"), only something they sell according to the text below. Unsure: \"people who'd buy from you\".\n\n"
+            "VIDEO TITLE: " + json.dumps(lv.get('title') or '', ensure_ascii=False) + "\nNOTE: " + json.dumps(note, ensure_ascii=False) + "\nABOUT THE CHANNEL: " + json.dumps((lead.get('about') or '')[:700], ensure_ascii=False) +
+            '\n\nReply ONLY with JSON: {"like": "", "short": "", "topic": "", "people": ""}', timeout=90)
+        d = json.loads(re.search(r'\{.*\}', raw, re.S).group(0))
+    except Exception as e: warn = str(e)[:160]; eng = 'template'
+    like = RS.clean_like(d.get('like'))
+    if like and len(RS._content(like) - RS._content(note)) > max(2, len(RS._content(like)) * 0.4): like = ''; warn = "Claude's wording added something you didn't say, so this uses your own words"
+    if not like: like = RS.clean_like(note) or RS.clean_like('your point that ' + (note if re.match(r"I\b|[A-Z]{2}", note) else note[:1].lower() + note[1:])); eng = 'template'
+    if not like: return {'error': 'Type just the point, in one short sentence without quotes or a question'}
+    W = {'mode': 'point', 'from': 'ritch', 'leverage': 'late point', 'strength': '', 'like': like, 'topic': RS.clean_topic(d.get('topic')), 'short': RS.clean_short(d.get('short')), 'people': RS.clean_people(d.get('people')), 'when': RS.when_words(sec), 'x': None, 'y': sec,
+         'recent_title': lv.get('title') or '', 'recent_id': lv.get('video_id') or '', 'recent_change': f'their best point ({like}) only comes at {_mmss(sec)}', 'popular_title': '', 'popular_id': '', 'popular_views_x': None, 'trial_line': None,
+         'trial_fix': f'open with the point at {_mmss(sec)}, then go on as before', 'paragraph': '', 'evidence': '', 'why': 'Written from the point you typed'}
+    L2 = dict(lead, note_w=W); e = winner_email(L2)
+    return dict(e, subjects=[e['subject']], engine=eng, warning=warn, style='winner', note_w=W, sources=[], check=winner_check(L2), issues=check(e['subject'], e['body'], lead, 'winner'))
 _TIMES_ON = "TIMES: you may name the brief's best_moment with its time in sentence 2 ('the bit at 3:12 where ___'), only a time that's in the brief. No time in subjects."
 _TIMES_OFF = "TIMES: never write a timestamp or exact time anywhere (no 'at 3:12', no 'm:ss'), in the body or the subjects."
 def deep_times(): return bool(C.load_settings().get('deep_times'))
@@ -745,7 +563,7 @@ def find_name(lead, engine='auto'):
             d = json.loads(m.group(0)); n = (re.sub(r"[^\w\-' ]|[\d_]", '', d.get('first_name') or '').strip().split(' ') or [''])[0]   # keeps accents: Zoë was saved as Zo
             return {'first_name': (n.capitalize() if n.islower() or n.isupper() and len(n) > 2 else n), 'evidence': d.get('evidence', ''), 'confidence': d.get('confidence', ''), 'engine': e}
         except Exception as x: errs.append(f'{e}: {x}')
-    g = C.guess_name(lead.get('title') or '', lead.get('about') or '', lead.get('email') or '', lead.get('video_snips') or '')
+    g = C.guess_name(lead.get('title') or '', lead.get('about') or '', lead.get('email') or '', lead.get('video_snips') or '', lead.get('website') or '')
     return {'first_name': g[0] if g[1] >= 2 else '', 'evidence': g[2] + ' (no AI: ' + '; '.join(errs) + ')', 'confidence': ['', 'low', 'medium', 'high'][g[1]], 'engine': 'guess'}
 
 def _parse(txt):
@@ -994,7 +812,7 @@ def write_email(lead, mode='OPEN', extra='', engine='auto', style='ask'):
         d = winner_email(lead)
         if not d: return {'error': 'No research yet for this lead', 'skip': False}
         eng = (lead.get('research') or {}).get('engine') or 'template'
-        d.update(engine='claude' if eng in ('claude', 'api') else 'template', research_engine=eng, check=winner_check(lead), sources=[], subjects=winner_subjects(lead), style='winner',
+        d.update(engine='claude' if eng in ('claude', 'api') else 'template', research_engine=eng, check=winner_check(lead), sources=[], subjects=[d['subject']], style='winner',
                  issues=check(d['subject'], d['body'], lead, 'winner'), warning=((lead.get('research') or {}).get('ai_off') or '') if eng == 'no-ai' else '', winner=W, paste_prompt=winner_paste_prompt(lead) if eng == 'no-ai' else '')
         return d
     if engine != 'template': lead_transcript(lead)
@@ -1043,7 +861,7 @@ BANNED = [(r'no pressure', '"no pressure" is banned'), (r'wishing you the best',
           (r"\bedit\w* (long-?form )?(educational|documentary|talking[- ]head|vlog|gaming|strategy[- ]gaming|commentary)\b[^.]{0,40}\bfor (a|one|another) (creator|client|channel)", 'keep your client vague: "I edit long-form videos for a creator"'),
           (r'\b\d+(\.\d+)?\s*%|\bgrew (a|the|my)\b|\b\d+k views\b|increase(d)? (your )?(views|retention)|maximi[sz]e retention', 'no outcome/view claims'),
           (r'^(best|cheers|thanks|regards)?,?\s*\n?\s*ritch\s*$', 'no sign-off (signature is automatic)')]
-LIMITS = {'winner': (25, 80, 'Josh style: about 45 words, 3 sentences'), 'seven': (25, 80, '7-minute email under 80 words'), 'insight': (30, 95, 'insight only ~60-80 words'), 'best': (40, 120, 'best-of-both ~70-100 words'), 'deep': (70, 125, 'deep research ~100 words, under 120'), 'flick': (70, 160, 'Flick-style ~120 words'), 'ask': (25, 60, 'ask-first ~45 words'), 'proof': (30, 75, 'cold ~55, under ~70 words'), 'warm': (35, 95, 'warm email 50-90 words'),
+LIMITS = {'winner': (35, 100, 'the main email is about 75 words'), 'seven': (25, 80, '7-minute email under 80 words'), 'insight': (30, 95, 'insight only ~60-80 words'), 'best': (40, 120, 'best-of-both ~70-100 words'), 'deep': (70, 125, 'deep research ~100 words, under 120'), 'flick': (70, 160, 'Flick-style ~120 words'), 'ask': (25, 60, 'ask-first ~45 words'), 'proof': (30, 75, 'cold ~55, under ~70 words'), 'warm': (35, 95, 'warm email 50-90 words'),
           'dm': (12, 45, 'warm DM ~35 words'), 'followup': (3, 40, 'follow-up under 2 sentences')}
 def fix(t):  # silent safe fixes
     return re.sub(r'\s*[\u2014\u2013]\s*', ', ', t or '').replace(' ,', ',')
@@ -1056,21 +874,22 @@ def check(subject, body, lead=None, style='ask'):
     if '\u2014' in body + subject: out.append('em-dash')
     if subject:
         if len(subject) > 60: out.append('subject over 60 chars')
-        elif len(subject) > 45: out.append('subject over 45 chars (cuts off on mobile)')
+        elif len(subject) > (54 if style == 'winner' else 45): out.append('subject over 45 chars (cuts off on mobile)')
         if style != 'flick' and re.fullmatch(r'\s*(application|inquiry|hello|hi|opportunity|collaboration|video editing services)\s*', subject, re.I): out.append('subject looks like spam')
         if style != 'flick' and ('!' in subject or re.search(r'[\U0001F300-\U0001FAFF]', subject)): out.append('no "!" or emojis in subject')
         if style in ('ask', 'proof') and re.search(r'[A-Z]{4,}', subject): out.append('no ALL CAPS in subject')
     body = re.sub(r'\[IMAGE\]', '', body)
     for rx, msg in BANNED:
         if style == 'flick' and msg in ('no self-intro',): continue   # "I'm a video editor" is part of the Flick template
-        if re.search(rx, body, re.I | re.M): out.append(msg)
+        if re.search(rx, body[:-len(SIGN)] if style == 'winner' and body.rstrip().endswith(SIGN) else body, re.I | re.M): out.append(msg)
     links = re.findall(r'https?://\S+', body)
     if len(links) > 2: out.append(f'{len(links)} links (one, two max)')
     if style == 'proof' and not links: out.append('add one matching sample link')
     if style == 'ask' and links: out.append('ask-first has no links')
     if style == 'winner':
-        if len(links) > (1 if 'PS. Portfolio:' in body else 0): out.append('no links in email 1 (the portfolio goes in follow-up 1)')
-        if not body.rstrip().endswith(('Want to see what I mean?',)) and 'PS. Portfolio:' not in body: out.append('end with the ask: Want to see what I mean?')
+        if links: out.append('no links in this email')
+        if WINNER_ASK not in body: out.append('ask: ' + WINNER_ASK)
+        if not body.rstrip().endswith(SIGN): out.append('end with two lines: Ritch, Video editor')
         if re.search(r'\b\d{1,2}:\d{2}\b', body): out.append('no m:ss times in the email')
     if style in ('best', 'deep', 'insight', 'seven') and links: out.append('no links in a first cold email (send samples once they reply)')
     if style in ('insight', 'seven'):   # Josh: never pitch editing in the first message
@@ -1111,10 +930,14 @@ def _coeffs(dst, src):
 FX_DEFAULT = {'brightness': 1.0, 'contrast': 0.95, 'saturation': 0.97, 'glow': 0.1, 'soft': 0.6, 'reflect': 0.06, 'match': 0.5, 'grain': 1.0, 'falloff': 0.7,
               'temp': 0.0, 'tint': 0.0, 'g_temp': 0.0, 'g_tint': 0.0, 'g_bright': 1.0, 'g_contrast': 1.0, 'g_sat': 1.0}
 
+def pic_vid(lead):
+    """the video on the picture: the one the email talks about, which can be their 2nd or 3rd newest"""
+    W = winner_fields(lead)
+    return W['recent_id'] if W.get('mode') == 'point' and W.get('recent_id') else (lead.get('latest_video') or {}).get('video_id')
 def source_urls(lead):
     """images you can put on the monitor. Real frames from the video first (they look like you're actually editing it),
     then YouTube's own stills, then the thumbnail."""
-    vid = (lead.get('latest_video') or {}).get('video_id')
+    vid = pic_vid(lead)
     if not vid: return []
     return ([{'id': f'frame{i}', 'label': lab, 'urls': [], 'frame': i} for i, lab in ((1, 'Frame: early'), (2, 'Frame: middle'), (3, 'Frame: late'))] +
             [{'id': f'hq{i}', 'label': 'Still ' + str(i), 'urls': [f'https://i.ytimg.com/vi/{vid}/maxres{i}.jpg', f'https://i.ytimg.com/vi/{vid}/sd{i}.jpg', f'https://i.ytimg.com/vi/{vid}/hq{i}.jpg']} for i in (1, 2, 3)] +
@@ -1156,6 +979,7 @@ def _vlock(vid):
 def _stream(vid):
     """the video's direct stream link (+ length). yt-dlp is the slow bit (~3-5 s), so the answer is kept in memory AND on disk
     until YouTube's link expires: reopening a lead, or the app, skips it."""
+    if not C.yt_down(): return None   # no video downloads from YouTube: YouTube's own preview pictures are used
     st = _STREAM.get(vid)
     if st and st[2] > time.time() + 120: return st
     if time.time() - _SFAIL.get(vid, 0) < 600: return None   # just failed: don't make every tile wait for it again
@@ -1225,8 +1049,14 @@ def _jsrt(yd=None):
 
 def js_helper_status():
     """for Setup: can YouTube frames work? (Deno/Node present)"""
-    st = _JS.get('get') or {}
-    return {'deno': bool(_tool('deno')), 'node': bool(shutil.which('node')), 'getting': st.get('state') == 'getting', 'error': st.get('error', '')}
+    st = _JS.get('get') or {}; h = _JS.get('have')
+    if h is None or h[1] is not _JS.get('get'): h = _js_look()   # first time, or the helper was just downloaded
+    elif time.time() - h[0] > 300 and not _JS.get('looking'): _JS['looking'] = True; _th.Thread(target=_js_look, daemon=True).start()
+    return dict(h[2], getting=st.get('state') == 'getting', error=st.get('error', ''))
+def _js_look():
+    """goes through every folder in PATH: hundreds of small disk checks on Windows, and during a search each one waits for its turn. Setup did this on every visit; now it's remembered"""
+    try: g = _JS.get('get'); h = _JS['have'] = (time.time(), g, {'deno': bool(_tool('deno')), 'node': bool(shutil.which('node'))}); return h
+    finally: _JS['looking'] = False
 
 def get_js_helper():
     """Setup > Video stills > Get helper: downloads Deno (official GitHub release, SHA-256 checked) next to yt-dlp. ~43 MB, runs in the background."""
@@ -1287,7 +1117,7 @@ def _ytdlp_cmds():
 def real_frame(lead, i=1):
     """a real 720p frame from their latest video (no download: ffmpeg jumps to the moment and decodes one keyframe).
     Skips black / blank moments (fades, title cards). Cached on disk so the editor and the email use the same frame."""
-    vid = (lead.get('latest_video') or {}).get('video_id')
+    vid = pic_vid(lead)
     if not vid: return None
     d = os.path.join(C.DATA, 'frames'); os.makedirs(d, exist_ok=True); out = _fpath(lead, i); mt = _moment_t(lead) if i == 1 else None
     if os.path.exists(out) and os.path.getsize(out) > 5000: return open(out, 'rb').read()
@@ -1325,6 +1155,7 @@ def _frame_via_ytdlp(vid, t, out, ff):
     """fallback when YouTube blocks direct reads: yt-dlp downloads just 2 seconds around the moment (it handles YouTube's
     protections), then ffmpeg takes one frame from that tiny clip"""
     clip = out + '.clip.mp4'
+    if not C.yt_down(): return None
     if time.time() - _FBLOCK.get(vid, 0) < 1800: return None
     for cmd in list(_ytdlp_cmds())[:1]:   # one quick try only
         try:
@@ -1344,7 +1175,7 @@ def _frame_via_ytdlp(vid, t, out, ff):
 
 def prefetch_frames(lead):
     """grab all 3 frames for a lead in the background, side by side, so they're ready before you look"""
-    if not (lead.get('latest_video') or {}).get('video_id'): return
+    if not pic_vid(lead) or not C.yt_down(): return
     for i in (1, 2, 3): _FRAME_POOL.submit(lambda i=i: real_frame(lead, i))
 
 def small_jpg(b, w=360):
@@ -1358,16 +1189,16 @@ def small_jpg(b, w=360):
 
 def _moment_t(lead):
     """seconds of the research's best moment, if it's in their latest video (the email names it, so the picture shows it)"""
-    W = lead.get('note_w') or {}   # one-line email about 3:10: the picture shows 3:10
-    if W.get('recent_id') and W.get('recent_id') == (lead.get('latest_video') or {}).get('video_id') and isinstance(W.get('y'), int): return W['y']
+    W = lead.get('note_w') or {}; P = winner_fields(lead); W = P if P.get('mode') == 'point' else W   # one-line email about 3:10: the picture shows 3:10
+    if W.get('recent_id') and W.get('recent_id') == pic_vid(lead) and isinstance(W.get('y'), int): return W['y']
     bm = ((lead.get('research') or {}).get('brief') or {}).get('best_moment') or {}
-    if bm.get('video_id') and bm.get('video_id') == (lead.get('latest_video') or {}).get('video_id') and isinstance(bm.get('seconds'), int): return bm['seconds']
+    if bm.get('video_id') and bm.get('video_id') == pic_vid(lead) and isinstance(bm.get('seconds'), int): return bm['seconds']
     return None
 def _fpath(lead, i):
-    vid = (lead.get('latest_video') or {}).get('video_id'); mt = _moment_t(lead) if i == 1 else None
+    vid = pic_vid(lead); mt = _moment_t(lead) if i == 1 else None
     return os.path.join(C.DATA, 'frames', f'{vid}_{i}.jpg' if mt is None else f'{vid}_1m{mt}.jpg')
 def frame_ready(lead, i=1):
-    vid = (lead.get('latest_video') or {}).get('video_id')
+    vid = pic_vid(lead)
     p = _fpath(lead, i)
     return bool(vid) and os.path.exists(p) and os.path.getsize(p) > 5000
 
@@ -1722,13 +1553,14 @@ def one_image(body):
     if len(parts) < 2: return body or ''
     return (parts[0] + '\n\n[IMAGE]\n\n' + '\n\n'.join(x for x in parts[1:] if x.strip())).strip()
 
-def _mime(to, subject, body, img=None, thread_hdr=None, alt='a moment from your latest video', fname='video.jpg', sig=''):
+def _mime(to, subject, body, img=None, thread_hdr=None, alt='a moment from your video', fname='video.jpg', sig=''):
     """plain + HTML email; the picture sits INLINE under the first lines (the 'visual hook'), not as an attachment.
     sig = your Gmail signature HTML, added at the bottom exactly like Gmail does (div class gmail_signature)"""
     from email.message import EmailMessage
     from email.utils import make_msgid
     import html as H
     m = EmailMessage(); m['To'] = to; m['Subject'] = subject
+    if (to or '').strip().lower() in _tests_ok(): m['X-SwipeReach-Test'] = '1'   # invisible: tells the app's own test emails from the answer you type to them in the same inbox
     if thread_hdr: m['In-Reply-To'] = m['References'] = thread_hdr
     body = one_image(body)
     plain = re.sub(r'\n*\[IMAGE\]\n*', '\n\n', body).strip()
@@ -1754,8 +1586,8 @@ _SIG = {}
 def signature(svc=None):
     """your Gmail signature (Settings > Signature). Gmail only adds it when YOU press Compose, never to drafts made by an app,
     so we add the exact same one ourselves. Read once and kept."""
-    mine = (C.load_settings().get('signature_html') or '').strip()
-    if mine: return '' if mine == '-' else mine   # the one you pasted in Setup wins ('-' = no signature)
+    mine = (C.load_settings().get('signature_html') or '-').strip()
+    if mine != 'gmail': return '' if mine == '-' else mine   # none unless you choose one in Setup: your Gmail one leads to the old portfolio page (Ritch 26 Dec)
     if 'html' in _SIG and time.time() - _SIG['t'] < 3600: return _SIG['html']
     html = ''
     try:
@@ -1766,12 +1598,35 @@ def signature(svc=None):
     except Exception: html = _SIG.get('html', '')
     _SIG.update(html=html, t=time.time()); return html
 
+class Held(RuntimeError):
+    """testing mode stopped this email: it was going to a real person"""
+def testing(): return bool(C.load_settings().get('fu_test'))
+def test_address():
+    """where tests go: the address you typed, else the connected Gmail"""
+    return (C.load_settings().get('test_to') or '').strip().lower() or _me(gmail())
+def _tests_ok(): return {x for x in ((C.load_settings().get('test_to') or '').strip().lower(), _ME.get('e') or '') if x}
+def send_draft_id(did):
+    """the ONLY place in SwipeReach where an email leaves. Testing mode is checked here, on the draft as Gmail holds it: unless every address on it
+    is your own, it is not sent. Can't read the draft = not sent"""
+    svc = gmail()
+    if testing():
+        _me(svc)
+        try: hs = ((svc.users().drafts().get(userId='me', id=did, format='metadata').execute().get('message') or {}).get('payload') or {}).get('headers') or []
+        except Exception as e:
+            if re.search(r'notFound|\b404\b', str(e)): raise
+            raise Held('Testing mode is on and Gmail could not show who this goes to, so it was not sent')
+        to = {a.lower() for h in hs if h['name'].lower() in ('to', 'cc', 'bcc') for a in re.findall(r"[^\s<>,;:\"()]+@[^\s<>,;:\"()]+", h['value'])}
+        if not to or not to <= _tests_ok(): raise Held('Testing mode is on, so nothing goes to real people. It stays in your Gmail Drafts')
+    return svc.users().drafts().send(userId='me', body={'id': did}).execute()
+
 def make_draft(lead, subject, body, img=None, draft_id=None):
     """one draft per lead: opening it again UPDATES the same Gmail draft instead of piling up copies in Drafts"""
     if not lead.get('email'): raise RuntimeError('This lead has no email yet')
+    import sr_boost as BO
+    if BO.said_no(lead): raise RuntimeError(BO.NO_MSG)
     svc = gmail()
-    msg = {'raw': _mime(lead['email'], subject, body, img, alt=('your video on my screen' if _img_mode(lead) == 'selfie' else 'a moment from your latest video'),
-                        fname=pic_name(lead), sig=signature(svc))}
+    msg = {'raw': _mime(lead['email'], subject, body, img, alt=('your video on my screen' if _img_mode(lead) == 'selfie' else 'a moment from your video'),
+                        fname=pic_name(lead), sig='' if body.rstrip().endswith(SIGN) else signature(svc))}   # signed already
     d = None
     if draft_id:
         try: d = svc.users().drafts().update(userId='me', id=draft_id, body={'id': draft_id, 'message': msg}).execute()
@@ -1801,12 +1656,53 @@ FU_VARIANTS = {   # Ritch's own follow-ups (stage A, no reply yet: 3 max, 1-2-2 
    [lambda n: "One last note, if the timing works out down the line, feel free to reach out anytime!\n\n- Ritch", lambda n: "One last note, if the timing works out down the line, feel free to reach out anytime!\n\n- Ritch"]],
 }
 FU_STYLE = {'flick': 'ask', 'best': 'ask', 'deep': 'ask', 'insight': 'ask'}   # both offered a 15-20 second edit, so the ask-first follow-ups fit
-def winner_fu(i, lead):
-    """the locked follow-ups (Malice cadence: next day, then every 2 days, 3 max, same thread): portfolio in the first one"""
-    lead = lead or {}; n = called(lead.get('first_name')); W = winner_fields(lead); link = portfolio_link(lead)
-    if i == 0: return f"Just bumping this up in case it got buried{', ' + n if n else ''}." + (f" Portfolio if you want context first: {link}" if link else '')
-    if i == 1: return f'Happy to just send the 20 seconds of "{_subj_title(W.get("recent_title"))}" so you can see it, no call needed.' if W.get('recent_title') else 'Happy to just send the 20 second version so you can see it, no call needed.'
-    return "If the timing works out down the line, feel free to reach out anytime. Genuinely think this could be a good fit."
+# ---- the main email's three follow-ups (26 Dec, project file outreach/follow-ups-for-business-owners.md): days 1, 3 and 5 after it. What's in it for their next video, their time, goodbye.
+# No name, no link, no call, and the way out is only in the first email. No Claude: their uploads are counted from the free feed on the day
+_NUM = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen']
+FU_PLAN = ['next', 'time', 'bye']
+FU_V = 176   # these words. A draft written with older ones gets the new ones right away (fresh_fu)
+FU_WORDS = {'next': "That video's already out, so this isn't about changing it. It's so you can see how your next one could start. Want me to send you the 20 seconds?",
+            'time': 'Do you do all the editing yourself?',
+            'editor': 'If someone already edits for you, feel free to pass the idea on: best point first. Want me to send the 20 seconds so they can see it?',
+            'bye': 'Last one from me. I wouldn\'t need anything from you, since the video\'s already up. If you ever want to see the 20 seconds, just reply "sure".'}
+class VideoDown(RuntimeError):
+    """the video of the first email is private or deleted: no more follow-ups about it"""
+VIDEO_MSG = "The video from your first email isn't public any more, so the follow-ups stopped"
+def pace(ages, full):
+    """days since each of their long videos -> 'Four videos in two weeks', or ''. full = how many days back the feed reaches"""
+    for d, w in ((7, 'a week'), (14, 'two weeks'), (21, 'three weeks'), (28, 'four weeks')):
+        n = sum(1 for a in ages if a <= d - 1)   # a day to spare: it is still true tomorrow
+        if n >= 3 and full >= d - 1: return f'{_NUM[min(n, 15)]} videos in {w}'
+    return ''
+def their_business(work):
+    """reads after "Running": 'coaching' -> 'a coaching business', 'running a clinic' -> 'a clinic'. Anything unsure = 'a business'"""
+    w = str(work or '').strip(); m = re.match(r'(?:running|owning) ((?:an?|the|two|three|their|her|his) .+)', w)
+    if m: return re.sub(r'^(their|her|his) ', 'a ', m.group(1)) if not re.match(r'(their|her|his) ([aeiou]|\w+s$)', m.group(1)) else 'a business'
+    if re.fullmatch(r'(?:[A-Za-z]+ )?(coaching|consulting|training|tutoring|photography|catering|landscaping|design|marketing)', w): return ('an ' if re.match(r'[aeio]|HR\b', w) else 'a ') + w + ' business'
+    return 'a business'
+def has_editor(lead, facts=None):
+    """somebody already edits for them: "do you do all the editing yourself?" would be a silly question"""
+    R = lead.get('research') or {}
+    return bool((facts or {}).get('editor') or str((R.get('brief') or {}).get('has_editor') or '').lower().startswith('yes') or (R.get('comments') or {}).get('editor_named') or 'credits an editor' in ' '.join(lead.get('reasons') or []))
+def fu_plan(lead):
+    """which follow-ups this lead gets, in order: what they already got, then the ones they haven't, the goodbye always last"""
+    o = (lead or {}).get('outreach') or {}
+    if o.get('style') != 'winner': return FU_PLAN
+    K = o.get('fu_kinds') or {}; got = [K.get(str(j)) or '?' for j in range(len(o.get('followups') or []))]
+    if 'bye' in got or len(got) >= 3: return got
+    return got + [k for k in FU_PLAN[:2] if k not in got and not (k == 'time' and 'editor' in got)][:2 - len(got)] + ['bye']
+def fu_max(lead): return len(fu_plan(lead))
+def winner_step(i, lead, facts=None):
+    """(text, kind) of this lead's follow-up i. kind: next | time | editor | bye"""
+    import sr_boost as BO
+    lead = lead or {}; W = winner_fields(lead); P = fu_plan(lead); k = P[min(i, len(P) - 1)]
+    if W.get('recent_id') and not BO.video_up(lead, W['recent_id']): raise VideoDown(VIDEO_MSG)
+    if k != 'time': return FU_WORDS.get(k, FU_WORDS['bye']), k
+    if facts is None: facts = BO.upload_facts(lead)
+    if has_editor(lead, facts): return FU_WORDS['editor'], 'editor'
+    p = pace(facts.get('ages') or [], facts.get('full') or 0); wk = W.get('work') or ''
+    return (p + ' is a lot' + (f' on top of {wk}' if wk else '') if p else f'Running {their_business(wk)} and a channel is a lot') + '. ' + FU_WORDS['time'], 'time'
+def winner_fu(i, lead): return winner_step(i, lead)[0]
 def fu_text(i, name='', style='ask', lead=None):
     if style == 'winner': return winner_fu(i, lead)
     if style in ('best', 'deep') and lead and situation(lead)['awareness'].startswith('hiring'): style = 'warm'   # that email asked "still looking?"
@@ -1829,7 +1725,7 @@ def due(lead, now=None):
     now = now or datetime.now(timezone.utc); o = lead.get('outreach') or {}
     if lead.get('status') not in ('contacted', 'followup') or not o.get('sent_at'): return None
     n = len(o.get('followups', []))
-    if n >= len(STAGE_A): return None
+    if n >= fu_max(lead): return None
     try: last = datetime.fromisoformat(str(o['followups'][-1] if n else o['sent_at']).replace('Z', '+00:00'))
     except (ValueError, TypeError): return None   # one damaged date must not break the home screen (state() counts due follow-ups over every lead)
     if last.tzinfo is None: last = last.replace(tzinfo=timezone.utc)
@@ -1920,7 +1816,7 @@ def find_sent_thread(email):
 
 AUTO_FROM = re.compile(r'(?i)mailer-daemon|postmaster|no-?reply|noreply|do-not-reply|notifications?@|(?:^|[<+.\-])bounces?[+@\-]')   # not "Bounce Studio <hi@bouncestudio.com>"
 AUTO_SUBJ = re.compile(r'(?i)^(automatic reply|auto[- ]?reply|out of (the )?office|ooo\b|delivery status notification|undeliverable|mail delivery (failed|subsystem)|returned mail|delivery (has )?failed|autoreply)')
-AUTO_HDRS = ['From', 'Subject', 'Auto-Submitted', 'X-Autoreply', 'X-Autorespond', 'Precedence']
+AUTO_HDRS = ['To', 'X-SwipeReach-Test', 'From', 'Subject', 'Auto-Submitted', 'X-Autoreply', 'X-Autorespond', 'Precedence']
 def is_auto(m):
     """an automatic message (out of office, "thanks, we'll get back to you", bounce): never a reply. Many autoresponders keep "Re: <your subject>",
     so the subject alone missed them and they counted as a reply (follow-ups stopped for someone who never answered)"""
@@ -1930,9 +1826,17 @@ def is_auto(m):
     if a and a != 'no': return True
     if 'x-autoreply' in h or 'x-autorespond' in h: return True
     return h.get('precedence', '').strip().lower() in ('auto_reply', 'bulk', 'junk')
+def own_first(t):
+    """the first email of a test conversation is always the app's, also when you pressed Send in Gmail (which drops the app's mark)"""
+    m = next((m for m in t.get('messages') or [] if 'DRAFT' not in m.get('labelIds', [])), None)
+    if m and 'SENT' in (m.get('labelIds') or []): m['_mine'] = True
+    return t
 def is_mine(m, me):
     """a message you sent: Gmail labels it SENT whatever address it went out from. Matching only your main address in From took your own
     emails for their replies when Gmail sends from another "Send mail as" address (status Replied the moment you send)"""
+    h = {x['name'].lower(): x['value'] for x in (m.get('payload') or {}).get('headers', [])}
+    if h.get('x-swipereach-test') or m.get('_mine'): return True
+    if me and [a.lower() for a in re.findall(r'[\w.+\'-]+@[\w.-]+\w', h.get('to', ''))] == [me] and me in h.get('from', '').lower(): return False   # you answered your own test from the same inbox
     if 'SENT' in (m.get('labelIds') or []): return True
     return bool(me) and me in next((h['value'] for h in (m.get('payload') or {}).get('headers', []) if h['name'] == 'From'), '').lower()
 _ME = {}
@@ -1964,7 +1868,7 @@ def thread_info(lead):
     else:
         svc = gmail(); me = _me(svc)
         t = svc.users().threads().get(userId='me', id=o['thread_id'], format='metadata', metadataHeaders=AUTO_HDRS).execute()
-    hdr = lambda m, k: next((h['value'] for h in m.get('payload', {}).get('headers', []) if h['name'] == k), '')
+    own_first(t); hdr = lambda m, k: next((h['value'] for h in m.get('payload', {}).get('headers', []) if h['name'] == k), '')
     late = lambda m: re.search(r'(?i)\(delay|delayed|still (being )?(trying|retried)|\bwarning\b', hdr(m, 'Subject'))   # "Delivery Status Notification (Delay)": Gmail is still trying, the address may be fine
     bounced = any(not late(m) and (re.search(r'(?i)mailer-daemon|postmaster', hdr(m, 'From')) or re.search(r'(?i)delivery status notification|undeliverable|delivery (has )?failed|address not found', hdr(m, 'Subject')))
                   for m in t['messages'])
@@ -1987,9 +1891,9 @@ def elsewhere(lead, every=0):
     if not e or not o.get('sent_at') or time.time() - _EL.get(k, 0) < every: return None
     svc = gmail(); at = datetime.fromisoformat(str(o['sent_at']).replace('Z', '+00:00')); at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
     r = svc.users().messages().list(userId='me', q=f'from:{e} -in:sent -in:drafts -in:spam -in:trash after:{int(at.timestamp())}', maxResults=10).execute().get('messages', [])
-    _EL[k] = time.time(); me = _me(svc)
+    _EL[k] = time.time(); me = _me(svc); others = {(x.get('outreach') or {}).get('thread_id') for x in C.worked()} if lead.get('test_of') else ()   # all your tests share one address: an answer to one is not an answer to the others
     for x in r:
-        if x.get('threadId') == o.get('thread_id'): continue
+        if x.get('threadId') == o.get('thread_id') or x.get('threadId') in others: continue
         m = svc.users().messages().get(userId='me', id=x['id'], format='metadata', metadataHeaders=AUTO_HDRS + ['List-Unsubscribe']).execute()
         if is_mine(m, me) or is_auto(m) or any(h['name'].lower() == 'list-unsubscribe' for h in (m.get('payload') or {}).get('headers', [])): continue   # their newsletter is not an answer
         return x['threadId']
@@ -2004,10 +1908,35 @@ def answer_to(msgs, me, default):
             if a: return a[-1]
         return default
     return default
-def followup_draft(lead, i, text=None, draft_id=None):
-    """a draft in this lead's conversation; draft_id = write it over that one (an outdated nudge)"""
+def fresh_fu(lead, draft_id=None):
+    """a follow-up that waited in Drafts: count their uploads again on the day it goes out, and look if the video is still public (VideoDown = don't send it).
+    Rewritten only when the words changed and you didn't touch the draft"""
+    import sr_boost as BO
+    o = lead.get('outreach') or {}; i = o.get('fu_ready'); did = draft_id or o.get('fu_draft'); today = time.strftime('%Y-%m-%d')
+    if o.get('style') != 'winner' or i is None or not did or not o.get('fu_text'): return False
+    if o.get('fu_day') == today and o.get('fu_v') == FU_V:
+        if o.get('fu_down'): raise VideoDown(VIDEO_MSG)
+        return False
+    try: t, k = winner_step(i, lead)
+    except VideoDown: o.update(fu_down=True, fu_day=today, fu_v=FU_V); raise
+    o.pop('fu_down', None)
+    if t != o['fu_text']:
+        m = gmail().users().drafts().get(userId='me', id=did, format='full').execute().get('message') or {}
+        same = lambda x: re.sub(r'\s+', ' ', str(x or '')).strip()
+        if same(BO._new_words(BO._text_of(m.get('payload')))) == same(o['fu_text']):
+            followup_draft(lead, i, t, did, True); o.setdefault('fu_kinds', {})[str(i)] = k
+        o['fu_text'] = t   # also when you changed the draft yourself: yours stays, and it isn't looked up again
+    o['fu_day'] = today; o['fu_v'] = FU_V; return True
+def followup_draft(lead, i, text=None, draft_id=None, only=False):
+    """a draft in this lead's conversation; draft_id = write it over that one (an outdated nudge). only = never make a second draft"""
+    import sr_boost as BO
+    if BO.said_no(lead): raise RuntimeError(BO.NO_MSG)
     o = lead['outreach']; svc = gmail()
-    t = svc.users().threads().get(userId='me', id=o['thread_id'], format='metadata', metadataHeaders=['Message-ID', 'Reply-To'] + AUTO_HDRS).execute()
+    if text is None and o.get('style') == 'winner':
+        text, k = winner_step(i, lead); o.pop('fu_plan', None)
+        o['fu_text'] = text; o['fu_v'] = FU_V; o['fu_day'] = time.strftime('%Y-%m-%d'); o['fu_kinds'] = dict(o.get('fu_kinds') or {}, **{str(i): k}); mark = True
+    else: mark = False
+    t = svc.users().threads().get(userId='me', id=o['thread_id'], format='metadata', metadataHeaders=['Message-ID', 'Reply-To'] + AUTO_HDRS).execute(); own_first(t)
     last = ([m for m in t['messages'] if 'DRAFT' not in m.get('labelIds', [])] or t['messages'])[-1]   # not another draft: an answer must hang under a mail they have
     hdrs = {h['name']: h['value'] for h in last['payload']['headers']}
     subj = hdrs.get('Subject', o.get('subject', '')); subj = subj if subj.lower().startswith('re:') else 'Re: ' + subj
@@ -2015,14 +1944,17 @@ def followup_draft(lead, i, text=None, draft_id=None):
     msg = {'message': {'raw': raw, 'threadId': o['thread_id']}}
     if draft_id:
         try: return svc.users().drafts().update(userId='me', id=draft_id, body=dict(msg, id=draft_id)).execute()['id']
-        except Exception: pass   # sent or deleted meanwhile
-    return svc.users().drafts().create(userId='me', body=msg).execute()['id']
+        except Exception:   # sent or deleted meanwhile
+            if only: raise
+    did = svc.users().drafts().create(userId='me', body=msg).execute()['id']
+    if mark: o['fu_draft'] = did
+    return did
 
 def check_thread(lead):
     """'replied' if anyone other than me wrote in the thread, 'sent' if my draft went out, else 'draft'"""
     svc = gmail(); o = lead.get('outreach') or {}
     me = svc.users().getProfile(userId='me').execute()['emailAddress'].lower()
-    t = svc.users().threads().get(userId='me', id=o['thread_id'], format='metadata', metadataHeaders=AUTO_HDRS + ['Date']).execute()
+    t = svc.users().threads().get(userId='me', id=o['thread_id'], format='metadata', metadataHeaders=AUTO_HDRS + ['Date']).execute(); own_first(t)
     st = 'draft'; has_draft = any('DRAFT' in m.get('labelIds', []) for m in t['messages'])   # all of them: a reply drafted after theirs was missed
     for m in t['messages']:
         if 'DRAFT' in m.get('labelIds', []): has_draft = True; continue

@@ -64,7 +64,8 @@ def checked(q, lead):
 
 def value(q):
     """how good a search has proven to be: > 0 good, 0 unknown, < 0 retired (ran 2+ times, kept nothing)"""
-    x = _load()['stats'].get(q.lower().strip())
+    return _val(_load()['stats'].get(q.lower().strip()))
+def _val(x):
     if not x or not x.get('checked'): return 0.0
     if x['runs'] >= 2 and x['kept'] == 0 and x['checked'] >= 15: return -1.0
     return (x['high'] * 3 + x['kept'] + x.get('won', 0) * 10) / (x['checked'] + 5)
@@ -154,6 +155,7 @@ def phrases(leads, per=3):
     Phrases are real word runs from the titles (never words glued together across a removed word)."""
     out = []
     for l in leads:
+        if str(l.get('niche') or '') == 'religion & faith' or l.get('status') == 'skip': continue   # their titles would send the next searches after more of the same
         grams = Counter()
         for t in l.get('video_titles') or []:
             seen = set()
@@ -253,7 +255,7 @@ def _refresh_trends(log, force):
 
 def summary():
     b = _load(); s = b['stats']
-    good = sorted((q for q in s if value(q) > 0), key=value, reverse=True)
-    return {'learned': len(b['learned']), 'tracked': len(s), 'retired': sum(1 for q in s if value(q) < 0),
+    vals = {q: _val(s.get(q.lower().strip())) for q in s}; good = sorted((q for q in s if vals[q] > 0), key=vals.get, reverse=True)
+    return {'learned': len(b['learned']), 'tracked': len(s), 'retired': sum(1 for q in s if vals[q] < 0),
             'top': [{'q': q, 'high': s[q]['high'], 'kept': s[q]['kept'], 'won': s[q].get('won', 0)} for q in good[:10]],
             'trending': [q for q, d in b['learned'].items() if d.get('from') == 'trending now'][-12:]}

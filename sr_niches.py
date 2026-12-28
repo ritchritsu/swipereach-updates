@@ -1353,3 +1353,41 @@ for _m in NICHES.values():
         for _n in list(_m[_g]): _m[_g][_n] = [q for q in _m[_g][_n] if not _CAR_Q.search(q)]
         for _n in [k for k, v in _m[_g].items() if not v]: _m[_g].pop(_n)
         if not _m[_g]: _m.pop(_g)
+
+# Dec 26 (Ritch: "i kinda want money and business coaching and investing"): these three are searched again.
+# Make-money-online, side hustles, crypto, day trading and real estate stay out (MMO and TECH_RE in sr_core.py).
+NICHES['business'].setdefault('Money & self-improvement', {}).update({
+ 'business coaches': ['business coach explains', 'business coaching for small business owners', 'how to grow your small business', 'small business advice', 'business strategy for small business',
+                      'how to get more clients', 'pricing your services', 'how to scale a service business', 'sales training for business owners', 'marketing for small business owners',
+                      'business mentor advice', 'coaching business tips', 'consultant explains business', 'leadership coach', 'business systems for owners', 'entrepreneur advice'],
+ 'money coaches': ['financial coach', 'money coach', 'budget coach', 'financial literacy coach', 'debt free coaching', 'money mindset coaching', 'financial coaching session', 'certified financial planner explains',
+                   'financial advisor explains', 'retirement planning advice', 'how to manage your money', 'money habits explained', 'budgeting tips for beginners'],
+ 'investing': ['investing for beginners', 'stock market explained', 'stock market for beginners', 'long term investing', 'index funds explained', 'value investing explained', 'dividend investing',
+               'dividend portfolio update', 'how to analyze a stock', 'stock analysis', 'etf investing', 'portfolio review', 'investor explains', 'retirement investing', 'wealth building explained'],
+})
+
+# Dec 26 (Ritch: "literally just anyone who has a business, who has the money to pay me"): a wide search over every kind of business.
+# People who own one say so in their titles ("my bakery", "my clients", "gym owner"). His skip list (real estate, law, accounting, crypto, day trading, dropshipping, make money online, podcasts, religion, politics, cars) stays out.
+_PAYERS = {'Businesses that can pay': {
+ 'coaches & consultants': ['executive coach', 'career coach advice', 'life coach explains', 'leadership consultant', 'communication coach', 'confidence coach', 'relationship coach advice', 'health coach explains',
+                           'productivity coach', 'adhd coach', 'consultant advice for business owners', 'work with me coaching program', 'coaching client results', 'image consultant', 'style coach'],
+ 'course & academy owners': ['welcome to my online course', 'enroll in my course', 'my online academy', 'free lesson from my course', 'free masterclass training', 'free workshop replay', 'inside my membership', 'student results from my program',
+                             'online school founder', 'course creator teaches', 'exam prep teacher', 'english teacher online course', 'art course online teacher'],
+ 'fitness & wellness studios': ['gym owner', 'personal trainer explains', 'online fitness coach', 'strength coach explains', 'pilates studio owner', 'yoga teacher online studio', 'running coach', 'golf coach lesson', 'tennis coach lesson',
+                                'swim coach technique', 'martial arts school owner', 'dance studio owner', 'physical therapist owned clinic', 'mobility coach'],
+ 'clinics & practices': ['chiropractor clinic', 'dentist clinic explains', 'orthodontist explains', 'dermatologist clinic', 'plastic surgeon explains', 'med spa owner', 'physiotherapy clinic', 'audiologist explains', 'optometrist clinic',
+                         'therapist private practice', 'functional medicine doctor', 'fertility doctor explains', 'veterinary clinic', 'nutritionist private practice', 'sleep doctor explains'],
+ 'trades & contractors': ['contractor explains cost', 'remodeling contractor', 'kitchen remodel company', 'roofing contractor', 'hvac business owner', 'plumbing business owner', 'electrician business owner', 'landscaping business owner',
+                          'lawn care business', 'pressure washing business', 'window cleaning business', 'painting contractor', 'concrete contractor', 'custom home builder', 'cabinet shop owner', 'flooring contractor', 'pool builder'],
+ 'shops, makers & brands': ['small business owner day', 'my small business', 'shop owner behind the scenes', 'etsy shop owner', 'handmade business owner', 'brand owner behind the scenes', 'clothing brand owner', 'skincare brand founder',
+                            'jewelry business owner', 'furniture maker business', 'candle business owner', 'print shop owner', 'florist business owner', 'plant nursery owner', 'yarn shop owner', 'product launch small business'],
+ 'food businesses': ['bakery owner', 'restaurant owner', 'cafe owner', 'coffee shop owner', 'food truck owner', 'chef owner restaurant', 'coffee roaster business', 'home bakery business', 'catering business owner', 'butcher shop owner',
+                     'cake business', 'winery owner', 'brewery owner'],
+ 'agencies & freelancers': ['agency owner', 'marketing agency owner', 'web design business', 'branding studio', 'graphic design business', 'freelance business owner', 'copywriter business', 'photography business', 'wedding photographer business',
+                            'videography business', 'interior design business', 'architect firm owner', 'virtual assistant business', 'social media manager business'],
+ 'events, beauty & travel': ['wedding planner', 'event planner business', 'salon owner', 'hairstylist educator', 'barbershop owner', 'makeup artist business', 'nail tech business', 'lash business owner', 'tattoo shop owner', 'tour operator', 'travel agent tips',
+                             'travel advisor explains', 'small hotel owner', 'bed and breakfast owner'],
+ 'founders & small companies': ['founder story', 'founder of my company', 'how i built my business', 'family owned business', 'behind the scenes of my business', 'growing my company', 'running a small company', 'service business owner', 'cleaning business owner',
+                                'business owner lessons learned', 'software founder explains', 'saas founder', 'manufacturing business owner', 'small farm business', 'franchise owner', 'hiring my first employee'],
+}}
+_was = NICHES['business']; NICHES['business'] = dict(_PAYERS, **_was)

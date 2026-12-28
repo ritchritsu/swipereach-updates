@@ -136,15 +136,39 @@ def _norm(v):
 
 
 _lock = threading.Lock()
+_SEEN = {}   # channel_id -> (the sheet row, the lead's version) when app and sheet last agreed: with the same row and the same lead there is nothing to compare
+
+
+def _read_tab(s, sid, step=5000):
+    """the whole tab, some thousand rows at a time: 70,000 rows in one answer froze the app while it was read"""
+    get = lambda r: s.spreadsheets().values().get(spreadsheetId=sid, range=f"'{TAB}'!{r}", valueRenderOption='FORMULA').execute().get('values', [])
+    try: size = next(x['properties']['gridProperties']['rowCount'] for x in s.spreadsheets().get(spreadsheetId=sid, fields='sheets(properties(title,gridProperties(rowCount)))').execute()['sheets'] if x['properties']['title'] == TAB)
+    except (KeyError, StopIteration): size = 0
+    if size <= step: return get(f'A2:{LAST}')
+    out = []
+    for n in range(2, size + 1, step):
+        v = get(f'A{n}:{LAST}{min(n + step - 1, size)}'); out += v
+        if n + step <= size: out += [[]] * (step - len(v))   # empty rows at the end of a part are left out by Google: the row numbers must stay right
+    return out
+
+
+def _edited(l, r):
+    """did you change something in this row of the sheet? (same tests as in sync's f)"""
+    last = l.get('_sheet') or {}
+    if str(r[I['Notes']]).strip() != (l.get('sheet_notes') or ''): return True
+    if not last: return False
+    st = status_key(r[I['Status']]); em = str(r[I['Email']]).strip(); fn = str(r[I['First name']]).strip()
+    return bool(st and st != 'removed' and st != last.get('status') and st != l.get('status')) or em != (last.get('email') or '') and em != (l.get('email') or '') and (not em or '@' in em) or fn != (last.get('first') or '') and fn != (l.get('first_name') or '')
 
 
 def sync(pull=True):
     """one full two-way sync. returns {'pulled', 'updated', 'added'}"""
     with _lock:
         L, s, sid = _svc(); ensure_tab()
-        vals = s.spreadsheets().values().get(spreadsheetId=sid, range=f"'{TAB}'!A2:{LAST}", valueRenderOption='FORMULA').execute().get('values', [])
+        vals = _read_tab(s, sid)
         rows = {}
         for n, r in enumerate(vals, start=2):
+            if not n % 200: time.sleep(0.001)   # clicks go first
             r = list(r) + [''] * (NCOL - len(r))
             cid = str(r[I['Channel ID']]).strip()
             if cid: rows[cid] = (n, r)
@@ -169,15 +193,21 @@ def sync(pull=True):
                     if fn != (last.get('first') or '') and fn != (l.get('first_name') or '') and last: l['first_name'] = fn; out['pulled'] += 1
                     nt = str(r[I['Notes']]).strip()
                     if nt != (l.get('sheet_notes') or ''): l['sheet_notes'] = nt
-            C.mutate(f)
+            C.mutate(f, [l['channel_id'] for l in list(C.leads_ro()) if l['channel_id'] in rows and _SEEN.get(l['channel_id']) != (hash(tuple(rows[l['channel_id']][1])), C.ver(l['channel_id'])) and _edited(l, rows[l['channel_id']][1])])
         # 2) app -> sheet (batched)
-        leads = C.leads_ro(); data, new, stamped = [], [], {}   # read only (no 30MB copy)
+        leads = list(C.leads_ro()); data, new, stamped, look = [], [], {}, 0   # read only (no 30MB copy)
         for l in leads:
-            want = row_of(l); hit = rows.get(l['channel_id'])
+            if l.get('test_of'): continue   # testing mode copies never reach the sheet
+            cid = l['channel_id']; hit = rows.get(cid); v = C.ver(cid)
+            if hit and _SEEN.get(cid) == (hash(tuple(hit[1])), v): continue   # neither side changed
+            look += 1
+            if not look % 50: time.sleep(0.001)
+            want = row_of(l)
             if hit:
                 n, cur = hit
                 if any(_norm(want[i]) != _norm(cur[i]) for i in range(NCOL) if i != I['Notes']):
-                    data.append({'range': f"'{TAB}'!A{n}:R{n}", 'values': [want[:I['Notes']]]}); out['updated'] += 1
+                    data.append({'range': f"'{TAB}'!A{n}:R{n}", 'values': [want[:I['Notes']]]}); out['updated'] += 1; _SEEN.pop(cid, None)
+                else: _SEEN[cid] = (hash(tuple(cur)), v)
             else:
                 want[I['Notes']] = ''; new.append(want)
             stamped[l['channel_id']] = {'status': l.get('status') or 'new', 'email': l.get('email') or '', 'first': l.get('first_name') or ''}
@@ -190,8 +220,8 @@ def sync(pull=True):
         if new:
             s.spreadsheets().values().append(spreadsheetId=sid, range=f"'{TAB}'!A1", valueInputOption='USER_ENTERED',
                                              insertDataOption='INSERT_ROWS', body={'values': new}).execute(); out['added'] = len(new)
-        if any(l.get('_sheet') != stamped.get(l['channel_id']) for l in leads):   # only save when a stamp actually changed
-            C.mutate(lambda Lx: [x.__setitem__('_sheet', stamped[x['channel_id']]) for x in Lx if x['channel_id'] in stamped and x.get('_sheet') != stamped[x['channel_id']]])
+        idx = C._index(); diff = [c for c, st in stamped.items() if c in idx and idx[c].get('_sheet') != st]   # only save when a stamp actually changed
+        if diff: C.mutate(lambda Lx: [x.__setitem__('_sheet', stamped[x['channel_id']]) for x in Lx], diff)
         return out
 
 
@@ -212,8 +242,7 @@ def restore():
                     'reasons': [x for x in str(r[I['Why it fits']]).split(' · ') if x], 'email': r[I['Email']], 'website': r[I['Website']], 'first_name': r[I['First name']],
                     'status': status_key(r[I['Status']]) or 'new', 'source': r[I['Source']], 'added': str(r[I['Added']]), 'history': [],
                     'sheet_notes': r[I['Notes']], 'restored': True})
-    if got: C.mutate(lambda Lx: Lx.extend(got))
-    return len(got)
+    return len(C._append(got)) if got else 0
 
 
 def known_ids():
@@ -240,6 +269,8 @@ class _Auto:
             if not self.dirty.wait(600): continue
             time.sleep(8)   # collect a burst of changes into one write
             if C.SEARCHING[0] and time.time() - getattr(self, 't_sync', 0) < 120: time.sleep(5); continue   # searching: sync at most every 2 min
+            gap = 60 - (time.time() - getattr(self, 't_sync', 0))
+            if gap > 0: time.sleep(gap)   # reading and comparing the whole tab: once a minute at most, not after every click
             self.dirty.clear(); self.t_sync = time.time()
             if not C.load_settings().get('sheet_push', True): continue
             try: self.last = sync(); self.err = None

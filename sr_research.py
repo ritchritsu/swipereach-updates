@@ -9,14 +9,14 @@ style writes from it.
 
 Why one Sonnet call over raw caption excerpts instead of 9 Haiku summaries first: the email needs ONE exact moment with
 its time. Summaries throw exact moments away, and 9 extra calls would take longer. ~6-8k tokens in, one answer out."""
-import os, re, json, time, threading
+import os, re, json, time, threading, random
 from concurrent.futures import ThreadPoolExecutor
 import sr_core as C, sr_compose as X
 
 class CaptionsBlocked(RuntimeError):
     """YouTube refuses caption reads for now: wait, never write an email from titles alone"""
-VER = 8   # 6: 'winner' fields (one strength the hits share, checked 2 of 3 popular / 2 of 3 recent, X vs Y seconds). 5: 5: groups compared with measured numbers + one checkable observation + 3 spots. 4: 4: per-video notes + call prep. 3: journey, curiosity_line, value_rating (older briefs are redone when used)
-CAPTION_BUDGET = 45   # seconds for all caption reads together
+VER = 9   # 9: 'points' (the main email since 26 Dec: their best point comes late). 6: 'winner' fields (one strength the hits share, checked 2 of 3 popular / 2 of 3 recent, X vs Y seconds). 5: 5: groups compared with measured numbers + one checkable observation + 3 spots. 4: 4: per-video notes + call prep. 3: journey, curiosity_line, value_rating (older briefs are redone when used)
+CAPTION_BUDGET = 150   # seconds for all caption reads together
 MAX_AGE = 14 * 86400
 _LOCKS = {}; _LK = threading.Lock()
 def _lock(cid):
@@ -107,17 +107,42 @@ def pick(vids):
     return out
 
 # ---------- 2. captions with timestamps ----------
-_BLOCKED = [0.0]   # YouTube refused caption reads (too many requests): don't ask again for 10 minutes (20, then 40 while it keeps refusing)
+_BLOCKED = [0.0]   # YouTube refused caption reads (too many requests): a full stop for 3 hours (then 6, then 12 when it refuses again within a day)
 _STRIKES = [0]
+def _capday(k=None, n=1):
+    """how many captions were read today and how often YouTube said stop: that is how SwipeReach learns what the limit allows. Also remembers a running limit over a restart"""
+    f = os.path.join(_cache_dir(), 'caption_days.json')
+    with _LK:
+        try: D = json.load(open(f, encoding='utf-8'))
+        except Exception: D = {}
+        d = D.setdefault(time.strftime('%Y-%m-%d'), {})
+        if k:
+            d[k] = d.get(k, 0) + n; D['until'] = _BLOCKED[0]; D['strikes'] = _STRIKES[0]
+            for x in sorted(x for x in D if x[:2] == '20')[:-30]: D.pop(x)
+            try: C.write_text(f, json.dumps(D))
+            except Exception: pass
+        return dict(d, until=D.get('until') or 0, strikes=D.get('strikes') or 0)
+def load_block():
+    """at the start: a limit that was running when the app closed still counts"""
+    d = _capday()
+    if d['until'] < time.time() + 13 * 3600: _BLOCKED[0] = d['until']
+    if time.time() - d['until'] < 86400: _STRIKES[0] = d['strikes']   # said no within the last day: the next no counts as another one
 def blocked_for():
-    """seconds until captions may be read again (0 = now)"""
-    return max(0, int(_BLOCKED[0] - time.time()))
+    """seconds until captions may be read again (0 = now): YouTube said no, or today's own maximum is reached"""
+    s = max(0, int(_BLOCKED[0] - time.time()))
+    if day_full(): t = time.localtime(); s = max(s, 86400 - t.tm_hour * 3600 - t.tm_min * 60 - t.tm_sec + 60)
+    return s
 def _block():
-    if blocked_for(): return   # reads running side by side are refused together: that's one strike
-    _BLOCKED[0] = time.time() + 600 * 2 ** min(_STRIKES[0], 2); _STRIKES[0] += 1
+    if time.time() < _BLOCKED[0]: return   # reads running side by side are refused together: that's one strike
+    if time.time() - _BLOCKED[0] > 86400: _STRIKES[0] = 0
+    _BLOCKED[0] = time.time() + 3 * 3600 * 2 ** min(_STRIKES[0], 2); _STRIKES[0] += 1; _capday('limit')
+def no_reads(): return not C.yt_auto() or blocked_for() > 0
+PASTE_MSG = "SwipeReach doesn't read YouTube by itself any more, so YouTube has no reason to limit you. Open one of the videos below, press your copy button there, and it writes from that. Or add a free Google key in Setup, then it needs only this one press"
 def blocked_msg():
-    return ("YouTube is limiting caption reads right now, so this lead's videos can't be read yet. Try again at about "
-            + time.strftime('%H:%M', time.localtime(max(_BLOCKED[0], time.time()) + 60)))
+    if not C.yt_auto(): return PASTE_MSG
+    s = blocked_for(); t = time.localtime(time.time() + s + 60); at = ('tomorrow at about ' if t.tm_yday != time.localtime().tm_yday else 'at about ') + time.strftime('%H:%M', t)
+    if day_full() and time.time() >= _BLOCKED[0]: return f"SwipeReach has read {READ_DAY} videos today and stops there, so YouTube doesn't start refusing. It goes on tomorrow"
+    return "YouTube is limiting caption reads right now, so SwipeReach leaves it alone and this lead's videos can't be read yet. Try again " + at
 def _conv(fetched):
     out = []
     for s in fetched:
@@ -134,10 +159,25 @@ def _cap_save(video_id, segs):
     try:
         C.write_text(_cap_file(video_id), json.dumps(segs, ensure_ascii=False))
         d = _cache_dir(); fs = [os.path.join(d, f) for f in os.listdir(d) if f.startswith('cap_')]
-        if len(fs) > 600:
+        if len(fs) > 1500:
             for f in sorted(fs, key=os.path.getmtime)[:150]: os.remove(f)
     except Exception: pass
 _VL = {}
+# ---- don't annoy YouTube (Ritch 26 Dec): one read at a time with a pause between, a daily maximum, and a long full stop when it says no
+READ_GAP, READ_DAY = 20, 36   # seconds between two reads; reads a day (12 leads). YouTube publishes no number: in Dec 2026 it said stop after 9 to 27 quick ones on some days
+_PACE = threading.Lock(); _LASTREAD = [0.0]
+def _none_file(): return os.path.join(_cache_dir(), 'caption_none.json')
+def _none(video_id, add=False):
+    """videos without captions, remembered for 3 days: not asked for again and again"""
+    with _LK:
+        try: D = json.load(open(_none_file(), encoding='utf-8'))
+        except Exception: D = {}
+        if add:
+            D[video_id] = time.time()
+            try: C.write_text(_none_file(), json.dumps({k: t for k, t in D.items() if time.time() - t < 3 * 86400}))
+            except Exception: pass
+        return time.time() - D.get(video_id, 0) < 3 * 86400
+def day_full(): return _capday().get('ask', 0) >= READ_DAY
 def segments(video_id, why=None):
     """captions from the PC when we have them, else from YouTube (one read per video, also when two parts of the app want it at once)"""
     got = _cap_load(video_id)
@@ -146,15 +186,306 @@ def segments(video_id, why=None):
     with lk:
         got = _cap_load(video_id)
         if got: return got
-        got = _yt_segments(video_id, why)
+        if _none(video_id):
+            if why is not None: why.append('no captions')
+            return []
+        w = []; got = _yt_segments(video_id, w)
+        if not got and w == ['no captions']: _none(video_id, True)
+        if why is not None: why += w
         if got: _cap_save(video_id, got)
         return got
+# ---- a transcript Ritch copied from the video's page himself (27 Dec): no request to YouTube at all
+_TS = re.compile(r'^\s*((?:\d{1,2}:)?\d{1,3}:\d\d)\s*(.*)$')
+_TSLAB = re.compile(r'(?i)^\s*(?:\d+\s*(?:hours?|minutes?|seconds?|hrs?|mins?|secs?)\s*,?\s*(?:and\s+)?)+')
+def _nolab(x, t):
+    """drops YouTube's spoken time ("1 minute, 5 seconds") in front of a line, only when it is this line's time: "5 minutes in the oven" stays"""
+    m = _TSLAB.match(x)
+    if not m: return x
+    n = sum(int(a) * {'h': 3600, 'm': 60, 's': 1}[u.lower()] for a, u in re.findall(r'(?i)(\d+)\s*([hms])', m.group(0)))
+    return x[m.end():] if n == t else x
+def parse_paste(text, dur=0):
+    """the transcript inside whatever was copied (also the whole page with Ctrl+A) -> [(start, text, duration)]. Chapters, comments and the videos next to it have times too: the longest row of rising times is the transcript"""
+    runs, cur, last = [], [], None
+    for ln in str(text or '').replace('\r', '').replace('\u00a0', ' ').split('\n'):
+        ln = ln.strip()
+        if not ln: continue
+        m = _TS.match(ln)
+        if m:
+            t = 0
+            for p in m.group(1).split(':'): t = t * 60 + int(p)
+            if last is not None and (t < last or t - last > 240): runs.append(cur); cur = []
+            cur.append([float(t), [_nolab(m.group(2), t).strip()]]); last = t
+        elif cur and len(cur[-1][1]) < 4 and _nolab(ln, cur[-1][0]).strip(): cur[-1][1].append(_nolab(ln, cur[-1][0]))
+    runs.append(cur)
+    runs = [[(t, re.sub(r'\s+', ' ', ' '.join(x for x in p if x)).strip()[:600]) for t, p in r] for r in runs]
+    runs = [[x for x in r if x[1] and not (dur and x[0] > dur + 5)] for r in runs]
+    best = max(runs, key=lambda r: sum(len(x[1].split()) for x in r), default=[])
+    if len(best) > 1: best[-1] = (best[-1][0], ' '.join(best[-1][1].split()[:40]))   # after the last line comes the rest of the page
+    return [(t, x, max(1.0, (best[i + 1][0] if i + 1 < len(best) else t + 4) - t)) for i, (t, x) in enumerate(best)]
+def _pasted_file(video_id): return _cap_file(video_id) + '.pasted'
+def pasted(video_id): return os.path.exists(_pasted_file(video_id))
+def paste(video_id, text, dur=0):
+    """saves a pasted transcript like a read one -> {'ok', 'lines', 'until'} or {'error'} in plain words"""
+    if not re.fullmatch(r'[\w-]{6,20}', str(video_id or '')): return {'error': "This lead has no video saved to put a transcript on"}
+    segs = parse_paste(text, dur); words = sum(len(x[1].split()) for x in segs)
+    if len(segs) < 5 or words < 60:
+        if len(str(text or '').split()) > 150 and not re.search(r'\d:\d\d', str(text)): return {'error': "The times are missing. In YouTube's transcript box press the three dots, choose Toggle timestamps, and copy it again"}
+        return {'error': "I can't find a transcript in that. On the video's page press Show transcript first, then Ctrl+A and Ctrl+C, and paste again"}
+    if segs[0][0] > 120: return {'error': f'That starts at {ts(segs[0][0])}. Copy the transcript from the top'}
+    if dur and dur > 240 and segs[-1][0] < dur * 0.4: return {'error': f'That only goes to {ts(segs[-1][0])} of {ts(dur)}. It may be cut off, or from another video. Copy the whole transcript'}
+    if max(len(str(text)), 1) and re.search(r'watch\?v=', str(text)) is None and dur and re.search(r'(?m)^\s*(\d+:)?\d+:\d\d', str(text)):
+        late = [x for x in parse_paste(text) if x[0] > dur + 30]
+        if len(late) > 5: return {'error': f'That is longer than this video ({ts(dur)}), so it looks like the transcript of another one'}
+    _cap_save(video_id, segs); C.write_text(_pasted_file(video_id), '1')
+    return {'ok': True, 'lines': len(segs), 'until': ts(segs[-1][0])}
+# ---- the copy button: a bookmark Ritch presses on the video's page. It presses "Show transcript" there, reads what the page shows and copies it.
+# It runs only on that press and SwipeReach looks at the clipboard only while a lead's box waits for a transcript ----
+CLIP_MARK = 'SwipeReach transcript'
+BTN_JS = r"""(async()=>{const D=document,S=ms=>new Promise(r=>setTimeout(r,ms)),A=(s,r)=>[...(r||D).querySelectorAll(s)];
+const say=(t,go)=>{let b=D.getElementById('srNote');if(b)b.remove();b=D.createElement(go?'button':'div');b.id='srNote';b.textContent=t;b.style.cssText='position:fixed;z-index:2147483647;top:70px;right:24px;max-width:340px;padding:14px 18px;border:0;border-radius:12px;background:#6d5dfc;color:#fff;font:600 15px/1.4 system-ui,sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.45);text-align:left'+(go?';cursor:pointer':'');if(go)b.onclick=go;D.body.appendChild(b);if(!go)setTimeout(()=>b.remove(),6000)};
+const id=/(^|\.)youtube\.com$/.test(location.hostname)&&location.pathname=='/watch'?new URLSearchParams(location.search).get('v'):'';
+if(!id)return say('Open a YouTube video first, then press this button');
+const read=()=>{for(const [q,tq,xq] of [['transcript-segment-view-model','.ytwTranscriptSegmentViewModelTimestamp','span[role="text"]'],['ytd-transcript-segment-renderer','.segment-timestamp','.segment-text']]){const a=A(q);if(!a.length)continue;
+const P=a[0].closest('ytd-engagement-panel-section-list-renderer');
+return a.filter(e=>e.closest('ytd-engagement-panel-section-list-renderer')===P).map(e=>{const t=e.querySelector(tq),x=e.querySelector(xq),n=((t&&t.textContent||'').match(/(\d+:)?\d+:\d\d/)||[''])[0];return [n,(x&&x.textContent||'').replace(/\s+/g,' ').trim()]}).filter(r=>r[0]&&r[1])}return []};
+let R=read();
+if(!R.length){const b=D.querySelector('ytd-video-description-transcript-section-renderer button')||A('button').find(b=>/^(show )?transcript$/i.test((b.getAttribute('aria-label')||b.textContent||'').trim()));
+if(!b)return say('I can\'t find a transcript on this video. Wait until the page has loaded and press again, or try another of their videos');
+say('Opening the transcript...');b.click();let n=-1;for(let i=0;i<32;i++){await S(300);R=read();if(R.length&&R.length==n)break;n=R.length}}
+if(!R.length)return say('The transcript did not open. Press Show transcript under the video, then press this button again');
+const sec=t=>t.split(':').reduce((a,b)=>a*60+ +b,0),v=D.querySelector('video');
+if(v&&isFinite(v.duration)&&!D.querySelector('.ad-showing')&&sec(R[R.length-1][0])>v.duration+20)return say('That transcript belongs to the video before this one. Reload the page and press again');
+const T='SwipeReach transcript\nhttps://www.youtube.com/watch?v='+id+'\n'+R.map(r=>r[0]+'\n'+r[1]).join('\n');
+const done=()=>say('Transcript copied. SwipeReach takes it from here');
+try{await Promise.race([navigator.clipboard.writeText(T),S(1500).then(()=>{throw 0})]);done()}
+catch(e){say('Press here to copy the transcript for SwipeReach',async()=>{try{await navigator.clipboard.writeText(T);done()}catch(e){say('Your browser did not allow the copy. Use Ctrl+A and Ctrl+C on this page')}})}})()"""
+def button_page():
+    """the page with the button to drag to the bookmarks bar -> its path"""
+    import html, urllib.parse
+    href = 'javascript:' + urllib.parse.quote('void ' + BTN_JS.replace('\n', ' '), safe="~()*!.'-_")
+    p = os.path.join(C.DATA, 'copy-button.html'); os.makedirs(C.DATA, exist_ok=True)
+    C.write_text(p, f"""<!doctype html><meta charset="utf-8"><title>SwipeReach copy button</title>
+<style>body{{background:#0f1116;color:#e9ebf1;font:17px/1.6 system-ui,"Segoe UI",sans-serif;max-width:640px;margin:8vh auto;padding:0 24px}}h1{{font-size:28px;line-height:1.2}}
+a.b{{display:inline-block;background:#6d5dfc;color:#fff;font-weight:600;padding:12px 22px;border-radius:10px;text-decoration:none;cursor:grab;margin:14px 0 20px}}li{{margin:8px 0}}p.s{{color:#a5abba;font-size:15px}}kbd{{background:#22252e;border-radius:5px;padding:2px 7px}}</style>
+<h1>Add the copy button to this browser</h1>
+<ol><li>Press <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>B</kbd> if you don't see your bookmarks bar.</li><li>Drag this button up to the bar and drop it there:</li></ol>
+<a class="b" href="{html.escape(href, quote=True)}" onclick="event.preventDefault();document.getElementById('m').textContent='Drag it to the bookmarks bar, a click here does nothing.'">Copy for SwipeReach</a><p class="s" id="m"></p>
+<ol start="3"><li>In SwipeReach press <b>Open the video</b> on a lead. When the video is open, press the button in the bar.</li></ol>
+<p class="s">You only do this once. The button works only when you press it: it opens the transcript of the video you have open and copies it.</p>""")
+    return p
+_CLIP = {'cid': None, 'seq': None}
+def clip_seq():
+    """Windows counts every copy: tells if something new was copied without looking at it"""
+    try: import ctypes; return ctypes.windll.user32.GetClipboardSequenceNumber()
+    except Exception: return None
+def clip_text():
+    """the text on the clipboard, None when another program is using it right now"""
+    import ctypes; u, k = ctypes.WinDLL('user32'), ctypes.WinDLL('kernel32'); P = ctypes.c_void_p
+    u.OpenClipboard.argtypes = [P]; u.GetClipboardData.argtypes = [ctypes.c_uint]; u.GetClipboardData.restype = P
+    k.GlobalLock.argtypes = [P]; k.GlobalLock.restype = P; k.GlobalUnlock.argtypes = [P]; k.GlobalSize.argtypes = [P]; k.GlobalSize.restype = ctypes.c_size_t
+    if not u.OpenClipboard(None): return None
+    try:
+        h = u.GetClipboardData(13)   # plain text; a picture or files give nothing
+        if not h or k.GlobalSize(h) > 6_000_000: return ''
+        q = k.GlobalLock(h)
+        if not q: return ''
+        try: return ctypes.wstring_at(q, k.GlobalSize(h) // 2).split('\0', 1)[0]
+        finally: k.GlobalUnlock(h)
+    finally: u.CloseClipboard()
+def clip_wait(cid):
+    """a lead's box starts waiting: only what is copied after this counts"""
+    _CLIP.update(cid=cid, seq=clip_seq()); return _CLIP['seq'] is not None
+def clip_match(text, vids):
+    """which of the lead's videos a copied text is the transcript of -> {'vid'} | {'other'} | {}. Anything that is no transcript is left alone"""
+    t = str(text or '')
+    if t.startswith(CLIP_MARK):
+        m = re.search(r'watch\?v=([\w-]{6,20})', t[:200]); i = m.group(1) if m else ''
+        return {'vid': i} if any(v['id'] == i for v in vids) else {'other': True}
+    if len(t) < 400 or len(re.findall(r'\d:\d\d', t)) < 5: return {}
+    flat = re.sub(r'\s+', ' ', t[:200000])   # the whole page, copied by hand: it has the title of the video on it, above the transcript
+    w = [(flat.find(re.sub(r'\s+', ' ', v['title']).strip()), v) for v in vids if len(v.get('title') or '') > 5]; w = [x for x in w if x[0] >= 0]
+    if not w: return {}
+    v = min(w, key=lambda x: x[0])[1]
+    return {'vid': v['id']} if len(parse_paste(t, v.get('dur') or 0)) >= 5 else {}
+def clip_look(cid, vids):
+    if _CLIP['cid'] != cid: return {'stop': True}
+    q = clip_seq()
+    if q is None: return {'stop': True}
+    if q == _CLIP['seq']: return {}
+    t = clip_text()
+    if t is None: return {}
+    _CLIP['seq'] = q; r = clip_match(t, vids)
+    if r.get('vid'): r['text'] = t
+    return r
+# ---- Google's own AI (Gemini API) listens to the video: Google takes public YouTube links there, so nothing on this PC reads YouTube (27 Dec).
+# Only the video's link and the question are sent, never anything about the lead. docs: ai.google.dev/gemini-api/docs/generate-content/video-understanding ----
+GEM_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash']   # free tier and they take video. Lite first: 5 seconds a video, and against real captions every line was right and about 1 second off (27 Dec); the others were overloaded
+GEM_URL = 'https://generativelanguage.googleapis.com/v1beta/models/'
+GEM_LEN, GEM_CLIP, GEM_DAY = 360, 60, 7.5 * 3600   # the first 6 minutes are enough (a point has to come in the first 5), in clips of a minute: in one long piece its times ran up to 3 minutes off, in clips about 1 second (checked with real captions 27 Dec); Google allows 8 hours of video a day for free
+_GEML = threading.Lock(); _GEMBAD = set()
+class GemError(RuntimeError):
+    def __init__(self, msg, kind=''): super().__init__(msg); self.kind = kind
+def gem_key(): return str(C.load_settings().get('gemini_key') or '').strip()
+def gem_on(): return bool(gem_key())
+def _gem_day(add=0, off=None):
+    """seconds of video listened to today and until when Google said stop. Google's day starts at midnight in California"""
+    f = os.path.join(_cache_dir(), 'gem_days.json'); day = time.strftime('%Y-%m-%d', time.gmtime(time.time() - 8 * 3600))
+    with _LK:
+        try: D = json.load(open(f, encoding='utf-8'))
+        except Exception: D = {}
+        if D.get('day') != day: D = {'day': day, 'sec': 0, 'n': 0, 'off': []}
+        if add: D['sec'] += add; D['n'] += 1
+        if off and off not in D['off']: D['off'].append(off)
+        if add or off:
+            try: C.write_text(f, json.dumps(D))
+            except Exception: pass
+        return D
+def _gem_again():
+    n = 86400 - (time.time() - 8 * 3600) % 86400; t = time.localtime(time.time() + n + 300)
+    return ('tomorrow' if t.tm_yday != time.localtime().tm_yday else 'today') + ' at about ' + time.strftime('%H:%M', t)
+def gem_full():
+    D = _gem_day(); return D['sec'] >= GEM_DAY or all(m in D['off'] for m in GEM_MODELS)
+def _gem_http(model, body, timeout=60):
+    import urllib.request
+    q = urllib.request.Request(GEM_URL + model + ':generateContent', json.dumps(body).encode(), {'Content-Type': 'application/json', 'x-goog-api-key': gem_key()})
+    with urllib.request.urlopen(q, timeout=timeout) as r: return json.loads(r.read().decode('utf-8', 'replace'))
+def _gem_ask(video_id, ask, a, b, out=9000, clip=0):
+    """one question about seconds a to b of a public video -> the answer. GemError in plain words when it can't"""
+    import urllib.error
+    if gem_full(): raise GemError(f"Google's free limit for listening to videos is used up for today. It works again {_gem_again()}", 'day')
+    def part(x, y): return {'fileData': {'fileUri': 'https://www.youtube.com/watch?v=' + video_id}, 'videoMetadata': dict({'fps': 0.2, 'endOffset': f'{int(y)}s'}, **({'startOffset': f'{int(x)}s'} if x else {}))}
+    P = [part(a, b)] if not clip else [q for n, x in enumerate(range(int(a), int(b), clip)) for q in ({'text': f'CLIP {n + 1}'}, part(x, min(x + clip, b)))]
+    body = {'contents': [{'role': 'user', 'parts': P + [{'text': ask}]}],
+            'generationConfig': {'mediaResolution': 'MEDIA_RESOLUTION_LOW', 'maxOutputTokens': out, 'thinkingConfig': {'thinkingLevel': 'LOW'}}}
+    last = None
+    for m in [m for m in GEM_MODELS if m not in _gem_day()['off']]:
+        for go in (0, 1):
+            try:
+                r = _gem_http(m, body); _gem_day(add=max(1, int(b - a)))
+                c = (r.get('candidates') or [{}])[0]; fin = c.get('finishReason') or (r.get('promptFeedback') or {}).get('blockReason') or ''
+                txt = ''.join(x.get('text') or '' for x in ((c.get('content') or {}).get('parts') or []) if not x.get('thought'))
+                if fin not in ('STOP', 'MAX_TOKENS') or not txt.strip():
+                    _rlog(f'gemini {m}: no answer for {video_id} ({fin})'); raise GemError("Google's AI didn't want to write down this video", 'video')
+                return txt
+            except urllib.error.HTTPError as e:
+                try: t = e.read().decode('utf-8', 'replace')
+                except Exception: t = ''
+                _rlog(f'gemini {m}: {e.code} {re.sub(chr(10), " ", t)[:300]}')
+                if 'API_KEY' in t or e.code == 401: raise GemError("Google didn't accept your Gemini key. Check it in Setup, under Emails", 'key')
+                if e.code == 429:
+                    w = re.search(r'"retryDelay":\s*"(\d+)', t); w = int(w.group(1)) + 2 if w else 35
+                    if 'PerDay' in t or go or w > 65: 
+                        if 'PerDay' in t: _gem_day(off=m)
+                        last = GemError(f"Google's free limit for listening to videos is used up for today. It works again {_gem_again()}" if 'PerDay' in t else "Google's AI has had too many questions in the last minutes. Try again in a few minutes", 'day' if 'PerDay' in t else 'busy'); break
+                    time.sleep(w); continue
+                if e.code == 404: last = GemError("Google changed its AI models, SwipeReach needs an update for this", 'model'); break
+                if e.code >= 500:
+                    last = GemError("Google's AI is busy right now. Try again in a few minutes", 'busy')
+                    if go: break
+                    time.sleep(4); continue
+                if e.code == 403 and re.search(r'SERVICE_DISABLED|has not been used|billing|location', t, re.I): raise GemError("Google doesn't let this key use Gemini yet. Make a new key at aistudio.google.com/apikey", 'key')
+                raise GemError("Google's AI can't open this video", 'video')   # private, unlisted, age limit, live
+            except GemError: raise
+            except (OSError, ValueError) as e:
+                _rlog(f'gemini {m}: {type(e).__name__}'); last = GemError("Couldn't reach Google's AI. Check your internet and try again", 'offline')
+                if go or 'timed out' in str(e): break
+                time.sleep(2)
+    raise last or GemError(f"Google's free limit for listening to videos is used up for today. It works again {_gem_again()}", 'day')
+GEM_ASK = """These are clips of one video, in order. For every clip, listen and write down what is said in it.
+Start every clip with a line "CLIP 1", "CLIP 2" and so on. Then one line for about every 8 seconds:
+M:SS the words
+M:SS is counted from the start of that clip, so it begins again at 0:00 in every clip and never goes past 1:00. Write the words exactly as they are spoken, never a summary and never something you only expect them to say. If they speak another language, translate it to English. Leave out music, sounds and text on the screen. If nobody speaks in a clip, write NO SPEECH under its line."""
+GEM_ONE = """Listen to this clip of a video and write down what is said, from the first word on. One line for about every 8 seconds, in this form and nothing else:
+M:SS the words
+M:SS is counted from the start of the clip, which is one minute long. Write the words exactly as they are spoken, never a summary and never something you only expect them to say. If they speak another language, translate it to English. Leave out music, sounds and text on the screen. If nobody speaks, answer only NO SPEECH."""
+def gem_clip(block, n):
+    """the lines of clip n -> [(seconds in the video, words)], [] when nobody speaks, None when its times can't be right.
+    It counts from the start of the clip or of the whole video, whatever we ask"""
+    K = []; a = n * GEM_CLIP
+    for m in re.finditer(r'(?m)^[\s*\-\[(]*((?:\d{1,2}:)?\d{1,3}:\d\d)(?:\.\d+)?[\])*:\s\-]*(.+)$', block):
+        t = 0
+        for x in m.group(1).split(':'): t = t * 60 + int(x)
+        w = re.sub(r'\s+', ' ', m.group(2)).strip(' *')
+        if w and not re.match(r'\W*NO SPEECH', w, re.I): K.append((float(t), w[:600]))
+    if not K: return [] if re.search('NO SPEECH', block, re.I) else None
+    if a and K[0][0] < a - 5: K = [(t + a, w) for t, w in K]
+    if K[0][0] < a - 5 or K[-1][0] > a + GEM_CLIP + 5 or any(y[0] < x[0] for x, y in zip(K, K[1:])): return None   # ran back or past the end of the clip: its times drifted
+    return K
+def gem_clips(txt):
+    B = re.split(r'(?mi)^\W*CLIP\s*(\d+)\b.*$', str(txt or ''))
+    return {int(k) - 1: gem_clip(b, int(k) - 1) for k, b in zip(B[1::2], B[2::2])}
+def gem_join(D, end):
+    """all clips -> [(start, words, seconds)], [] when it can't be a real transcript of this stretch"""
+    L = [x for n in sorted(D) for x in D[n] or []]
+    L = [x for i, x in enumerate(L) if not i or x[0] >= L[i - 1][0]]
+    if len(L) < 5 or L[-1][0] > end + 8 or L[0][0] > 120 or L[-1][0] < end * 0.6: return []
+    n = sum(len(x[1].split()) for x in L)
+    if not 35 <= n / max(L[-1][0] / 60, 0.5) <= 280 or len({x[1].lower() for x in L}) < len(L) * 0.6: return []   # nobody talks that fast or slow, or it got stuck repeating
+    return [(t, x, max(1.0, (L[i + 1][0] if i + 1 < len(L) else t + 6) - t)) for i, (t, x) in enumerate(L)]
+def gem_fits(segs, title, desc=''):
+    """checked with YouTube's own title and description: a transcript that shares nothing with them is of something else"""
+    W = lambda x: {w[:-1] if w.endswith('s') else w for w in re.findall(r"[a-z]{4,}", re.sub(r'https?://\S+', ' ', str(x or '').lower())) if w not in _STOP}
+    a = W(title) | W(str(desc or '')[:600]); return len(a) < 3 or bool(a & W(' '.join(s[1] for s in segs)))
+def _gem_file(video_id): return _cap_file(video_id) + '.gem'
+def gem_heard(video_id): return bool(video_id) and os.path.exists(_gem_file(video_id)) and not pasted(video_id)
+def gem_read(v):
+    """listens to one video and saves what is said like a read one. True, or GemError"""
+    end = min(v.get('dur') or GEM_LEN, GEM_LEN)
+    with _GEML:
+        if _cap_load(v['id']): return True
+        t0 = time.time()
+        N = range(len(range(0, int(end), GEM_CLIP))); txt = _gem_ask(v['id'], GEM_ASK, 0, end, clip=GEM_CLIP); D = gem_clips(txt); again = [n for n in N if D.get(n) is None]
+        if again: _rlog(f"gemini: {v['id']} asked again for clip {', '.join(str(n + 1) for n in again)}")
+        for n in again:   # the times ran off in this minute: asked for on its own, that goes right nearly always
+            D[n] = gem_clip(_gem_ask(v['id'], GEM_ONE, n * GEM_CLIP, min((n + 1) * GEM_CLIP, end), 3000), n)
+        segs = gem_join(D, end) if all(D.get(n) is not None for n in N) else []
+        if segs and not gem_fits(segs, v.get('title'), v.get('desc')): segs = []
+        if not segs:
+            _none(v['id'], True); _rlog(f"gemini: answer not usable for {v['id']} ({len(txt)} characters)"); raise GemError("Google's AI couldn't write down this video well enough to trust it", 'video')
+        _cap_save(v['id'], segs); C.write_text(_gem_file(v['id']), '1'); _rlog(f"gemini: heard {v['id']}, {len(segs)} lines in {time.time() - t0:.0f} s"); return True
+def gem_left(cid):
+    """their newest videos nobody has listened to yet"""
+    P = pick(uploads(cid)); I = ask_ids(P); return [v for v in P if v['id'] in I and not v.get('live') and not _cap_load(v['id']) and not _none(v['id'])]
+def gem_lead(cid, log=lambda m: None):
+    """one of the lead's newest videos, the first that works (two tries at most)"""
+    err = GemError("Google's AI couldn't use any of their newest videos", 'video')
+    for v in gem_left(cid)[:2]:
+        log("Google's AI is listening to their video…")
+        try: return gem_read(v)
+        except GemError as e:
+            err = e
+            if e.kind != 'video': break
+    raise err
+def gem_again(video_id, sec, segs):
+    """listens a second time, only to the moment the email is about and without saying what to expect -> True (same words), False (other words), None (couldn't)"""
+    a = max(0, int(sec) - 6)   # a narrow look: a time that is more than about 10 seconds off doesn't pass
+    try: txt = _gem_ask(video_id, 'Write down exactly what is said here, word for word, without times or comments. If they speak another language, translate it to English. If nobody speaks, answer only NO SPEECH.', a, int(sec) + 16, 1500)
+    except GemError: return None
+    want = _content(' '.join(x[1] for x in segs if sec - 1 <= x[0] <= sec + 7)); return len(want & _content(txt)) >= max(2, len(want) * 0.4)
+def gem_test():
+    """does the key work? Asks only for the model's name: no video, nothing counted"""
+    import urllib.request, urllib.error
+    try:
+        with urllib.request.urlopen(urllib.request.Request(GEM_URL + GEM_MODELS[0], headers={'x-goog-api-key': gem_key()}), timeout=20) as r: r.read()
+        return {'ok': True}
+    except urllib.error.HTTPError as e: return {'error': "Google didn't accept this key. Copy it again from aistudio.google.com/apikey" if e.code in (400, 401, 403) else f'Google answered {e.code}, try again in a few minutes'}
+    except Exception: return {'error': "Couldn't reach Google. Check your internet"}
+def targets(cid):
+    """their 3 newest videos, the ones an email can be about (YouTube's official API, one day old at most)"""
+    P = pick(uploads(cid)); I = ask_ids(P)
+    return [{'id': v['id'], 'title': v['title'], 'dur': v['dur'], 'len': ts(v['dur']), 'have': bool(_cap_load(v['id']))} for v in P if v['id'] in I]
+def have_any(cid, latest=''):
+    """is there anything read or pasted for this lead already? Asks nobody"""
+    if latest and _cap_load(latest): return True
+    try: vids = json.load(open(os.path.join(_cache_dir(), cid + '_uploads.json'), encoding='utf-8'))['vids']
+    except Exception: return False
+    return any(_cap_load(i) for i in ask_ids(pick(vids)))
 def _yt_segments(video_id, why=None):
     """[(start_seconds, text, duration)] from YouTube's captions, [] if there are none.
     English first (their own captions, then YouTube's automatic ones); a channel in another language gets its captions
     translated to English by YouTube. Members-only, private, age-restricted or captions-off videos just return [].
     why (a list) collects the reason a video had no captions, so the panel can say it plainly."""
-    if time.time() < _BLOCKED[0]:
+    if no_reads():
         if why is not None: why.append('blocked')
         return []
     try:
@@ -163,6 +494,13 @@ def _yt_segments(video_id, why=None):
         if why is not None: why.append('no caption reader')
         return []
     langs = ['en', 'en-US', 'en-GB', 'en-CA', 'en-AU']
+    with _PACE:
+        time.sleep(max(0, min(READ_GAP * 2, _LASTREAD[0] + READ_GAP + random.random() * READ_GAP / 2 - time.time()))); _LASTREAD[0] = time.time()
+        if blocked_for():   # it said no, or the day filled up, while this one waited its turn
+            if why is not None: why.append('blocked')
+            return []
+        _capday('ask'); return _ask_captions(Y, video_id, langs, why)
+def _ask_captions(Y, video_id, langs, why):
     try:
         try: tl = Y().list(video_id)                 # v1.x
         except (AttributeError, TypeError): tl = Y.list_transcripts(video_id)   # v0.6
@@ -175,7 +513,7 @@ def _yt_segments(video_id, why=None):
             if getattr(t, 'is_translatable', False) and not str(getattr(t, 'language_code', '')).startswith('en'):
                 try: t = t.translate('en')
                 except Exception: pass
-        out = _conv(t.fetch()); _STRIKES[0] = 0
+        out = _conv(t.fetch()); _capday('read')
         return out
     except Exception as e:
         n = type(e).__name__; m = str(e)
@@ -351,7 +689,7 @@ def _prompt(lead, picked, recent_titles, moments, meas=None, cm=None, cmp=None):
     vids = []
     for v in picked:
         vids.append(f"--- {v['group'].upper()}: \"{v['title']}\" ({v['published']}, {v['views']:,} views, {ts(v['dur'])} long){'' if v.get('captions') else ' [no captions: title/description only]'}\n"
-                    + (v.get('excerpt') or ('Description: ' + (v.get('desc') or '')[:300])))
+                    + (v.get('read') or v.get('excerpt') or ('Description: ' + (v.get('desc') or '')[:300])))
     facts = {'channel': lead.get('title'), 'niche': lead.get('niche'), 'subs': lead.get('subs'), 'about': (lead.get('about') or '')[:800],
              'why_they_fit (from the app)': lead.get('reasons') or [], 'last_30_uploads (title, views, length, date)': recent_titles}
     return ("You are doing the '7-minute research' an experienced YouTube editor does before cold-emailing a creator: "
@@ -381,7 +719,9 @@ def _prompt(lead, picked, recent_titles, moments, meas=None, cm=None, cmp=None):
             ' "followup_line": "ONE short, warm sentence for a later follow-up that mentions a DIFFERENT video or moment than best_moment (compliment, no critique, e.g. \'Also just caught your ___ video, the ___ bit was so good.\')",\n'
             ' "observation": {"text": "the ONE clearest, checkable difference between their hits, their newest and their oldest videos that an editor could act on, in one plain sentence (prefer the measured differences above; never invent)", "video": "exact title where Ritch can see it", "time": "m:ss where he can check it (must appear in the excerpts, viewer comments or measured numbers)", "check": "what he will see or hear at that time, in a few words"},\n'
             ' "spots": [{"video": "exact title (a NEWEST video)", "time": "m:ss", "what": "what he would tighten there, in a few words"}] (exactly 3, times only from the excerpts or measured pauses: what Ritch sends if they reply yes),\n'
-            ' "winner": {"strength": "ONE concrete thing their most popular videos do that the newest ones do less or later, as a verb phrase that reads after \'you\', never just \'say what the video is about\' or its length, starting with the plain verb, no adverb or \'don\'t\' first (e.g. \'get to the result\', \'start with the client\'s problem\', \'show the finished build\')", "leverage": "hook|pacing|personality|repetition|payoff", "popular_title": "exact title of the popular video that shows it best", "recent_title": "exact title of their very NEWEST video (the first of the newest ones): the email says \"your newest one\", so pick a strength that is weaker in that video", "popular_hits": 0-3 (how many of the 3 most popular show it clearly), "recent_misses": 0-3 (how many of the 3 newest lack it or show it late), "x_seconds": "seconds into popular_title where it shows up (from the [m:ss] lines) or null", "y_seconds": "seconds into recent_title where it shows up, or null", "popular_topic": "what popular_title is about in 2-4 words that read in \'your ___ video\' (leave out the word video), lowercase except names, places, brands and acronyms (e.g. \'line art\', \'budget gaming PC\', \'quitting KDP\')", "recent_topic": "what recent_title is about, same style (e.g. \'layered laser cut designs\')", "trial_line": {"time": "m:ss in recent_title", "text": "the exact words from recent_title\'s captions the 20 second re-cut would use (the line to move to the open, the stretch to tighten, the repeat to cut, the payoff to tease); null if recent_title has nothing like that, then this strength can\'t be promised"}, "recent_change": "what is different in recent_title, said neutrally in under 10 words, reading after \'The newest one\' (e.g. \'takes about 20 seconds to get there\', \'has longer talking stretches\'); no m:ss times", "paragraph": "2 sentences, max 55 words, in this shape: In \\"POPULAR_TITLE\\" you STRENGTH (with a real number when you have one), and I think that\'s a big part of why it took off (or: why it got Nx your usual views, only if the numbers say so). In \\"RECENT_TITLE\\" WHAT CHANGED, said neutrally (e.g. it takes about 45 seconds / there are longer talking stretches / the main point gets said three times). No m:ss times, no em-dashes", "trial_fix": "what the 20 second re-cut of RECENT_TITLE\'s opening would do, max 15 words (e.g. open on the result, tighten it so it moves like the hit, tease the payoff first)", "evidence": "one line per video group backing it (internal)", "others": [the other 4 strengths you checked (hook, pacing, personality, repetition, payoff minus the one above), each {"leverage", "strength", "popular_hits", "recent_misses", "popular_title", "recent_title", "popular_topic", "recent_topic", "recent_change", "x_seconds", "y_seconds", "trial_line"} with honest counts, even when they fail], "single": {"recent_title": "exact title of a NEWEST video", "recent_topic": "2-4 words", "trial_line": {"time": "m:ss", "text": "exact caption words the fix would use"}, "issue": "only if no strength holds: ONE clear, specific, fixable thing in that video that reads after \'The newest one\' (e.g. \'takes about 40 seconds before the first step\'), under 14 words, else null"}},\n'
+            ' "first_name": "the first name of the person who runs the channel, only when they say it or write it in the text above, else \'\'",\n'
+            ' "work": "what else the owner spends their time on besides the videos, 1-3 words that read after \'on top of\' (e.g. \'coaching\', \'running a clinic\'), only what the text above shows they do now, else \'\'",\n'
+            ' "points": [up to 4 candidates for a cold email that says: I really like LIKE. But it only comes up {time} in, so PEOPLE might leave before then. Look at every NEWEST video on its own. Each: {"video": "exact title of a NEWEST video", "time": "m:ss of the line where they FIRST make this point", "quote": "8 to 20 exact words from the captions at that time", "like": "the point itself in plain words, max 20 words, reading after \'I really like\' and starting with \'your point that\', \'how you\' or \'your idea of\' (e.g. \'your point that the next job needs different skills from the one that got you promoted\'). It must be exactly what they say there, not the title said again, not praise", "short": "the point again in 2-5 words that read after \'that point about\' (e.g. \'new skills for the next job\')", "topic": "what the video is about in 1-3 words that read in \'your ___ video\', lowercase except names", "people": "who would pay THEM, max 7 words, starting with a kind of person and who\'d (e.g. \'people who\'d hire you\', \'people who\'d buy your planners\'), only something they really sell", "opening": "what they say in the first 45 seconds, max 15 words", "already_open": true when the first 45 seconds already make this point, promise it, or open with something just as strong, "why": "why this is the most useful or surprising thing said in the first 5 minutes, max 15 words"}. Rules: the point is made between 0:45 and 5:00 and nowhere earlier. It is something a stranger would find useful or surprising on its own, that could open the video. Not a sponsor, an ad for their own product, a greeting or a list of what is coming, and not simply the next item of a list or the next step of a how-to: that has to come later. Meditations, music and videos that just show something have no such point. Best first. An honest [] is better than a weak one],\n'
             ' "has_editor": "yes|maybe|no: does it look like someone already edits for them (credits, viewers praising the editing, very polished cuts)"}')
 
 def _rlog(msg):
@@ -412,8 +752,21 @@ def research(lead, force=False, log=lambda m: None):
     return R
 
 def ask_ids(picked):
-    """the videos whose captions are read: their newest and most popular. The email compares those two; the 3 oldest go by title (a third fewer reads, so YouTube blocks later)"""
-    return [v['id'] for v in picked if v['group'] != 'oldest'] or [v['id'] for v in picked]
+    """the videos whose captions are read: their 3 newest. The email is about one point in one of them, the rest go by title (half the reads, so YouTube blocks later)"""
+    return [v['id'] for v in picked if v['group'] == 'newest'] or [v['id'] for v in picked]
+def read_ahead(cid):
+    """captions of a lead's 3 newest videos, saved on the PC for when the email is written. One video per call. True = read one, None = nothing left to read, False = not now"""
+    if no_reads() or not _CAPS.acquire(blocking=False): return False   # a lead you opened comes first
+    try:
+        for i in ask_ids(pick(uploads(cid))):
+            if _cap_load(i) or i in _NOCAP: continue
+            w = []; got = segments(i, w)
+            if got: return True
+            if 'blocked' in w or 'offline' in w: return False
+            _NOCAP.add(i); return True
+        return None
+    finally: _CAPS.release()
+_NOCAP = set()
 def _read(cid, log, diag):
     """their 9 videos + captions + comments (the YouTube half of a research run)"""
     log('Listing their videos…')
@@ -421,9 +774,9 @@ def _read(cid, log, diag):
     if not vids: raise RuntimeError('No videos found for this channel')
     picked = pick(vids)
     ask = ask_ids(picked)
-    log(f'Reading captions of {len(ask)} videos…')
+    n_ = sum(1 for i in ask if not _cap_load(i)); log(f'Reading captions of {len(ask)} videos' + (', slowly so YouTube stays happy (about a minute)…' if n_ > 1 else '…'))
     why = []; segs = [[] for _ in picked]; diag['why'] = why; diag['total'] = len(ask)
-    ex = ThreadPoolExecutor(max_workers=3)   # 2 caption reads at a time + the comments (3 got blocked after a single lead on Dec 22)
+    ex = ThreadPoolExecutor(max_workers=2)   # one caption read at a time next to the comments: YouTube limits bursts
     try:
         cm_f = ex.submit(comments, picked[0]['id']) if picked else None
         futs = {ex.submit(segments, v['id'], why): i for i, v in enumerate(picked) if v['id'] in ask}
@@ -452,15 +805,20 @@ def _research(lead, force, log, diag):
         fr = _FRESH.get(cid)
         if fr and fr[0] > asked and fr[1].get('latest') == latest: return fr[1]   # someone else just finished this lead while we waited
         t0 = time.time()
-        if blocked_for(): raise CaptionsBlocked(blocked_msg())   # known already: no quota or Claude spent on a guess
+        heard = False
+        if gem_on() and no_reads() and not have_any(cid, latest):
+            try: heard = gem_lead(cid, log)
+            except GemError as e: raise CaptionsBlocked(str(e))
+        if not heard and no_reads() and not have_any(cid, latest): raise CaptionsBlocked(blocked_msg())   # known already: no quota or Claude spent on a guess (unless they were read ahead)
         with _CAPS:
             t0 = time.time()
             picked, vids, segs, cm, why = _read(cid, log, diag)
         got = sum(1 for s in segs if s)
-        if got < min(4, len(ask_ids(picked))) and 'blocked' in why: diag['got'] = got; raise CaptionsBlocked(blocked_msg())
+        if got < (1 if not C.yt_auto() or any(pasted(v['id']) for v in picked) else min(2, len(ask_ids(picked)))) and 'blocked' in why: diag['got'] = got; raise CaptionsBlocked(blocked_msg())
         if not got and 'offline' in why: diag['got'] = 0; raise Offline("Couldn't reach YouTube to read their videos. Check your internet and try again")   # not their fault: never "skip this lead"
         for v, s in zip(picked, segs):
             v['captions'] = bool(s); v['excerpt'] = excerpt(s)
+            v['read'] = excerpt(s, 9000, LATEST + 30, (0.6,), 45, 0.9) if s and v['group'] == 'newest' else ''   # the first 5 minutes word for word: that is where the point has to be
             v['transcript'] = long_excerpt(s)   # longer read for the free-Claude prompt
         moments = cm.get('moments') or []
         got = sum(1 for s in segs if s); diag['got'] = got
@@ -491,7 +849,20 @@ def _research(lead, force, log, diag):
         for k, v in enumerate(picked):
             v['note'] = byt.get(v['title'].strip().lower()) or (str(pv[k].get('note') or '') if k < len(pv) else '')
         _tie(brief, picked)
-        brief['winner'] = winner(brief.get('winner'), picked, allm, cmp, segs)
+        cands_ = brief.pop('points', None); brief['winner'] = point(cands_, picked, segs, cmp)
+        for _ in range(2):   # words and times Google's AI heard can be wrong: heard a second time, on its own, before an email is built on them
+            W = brief['winner']; gi = W.get('recent_id') if W.get('mode') == 'point' else ''
+            if not gem_heard(gi): break
+            log('Checking that moment a second time…'); same = gem_again(gi, W['y'], next((g for v, g in zip(picked, segs) if v['id'] == gi), []))
+            if same is not False: W['heard'] = 2 if same else 1; W['why'] = W['why'].replace('(checked in the captions)', "(Google's AI heard it there" + (' twice)' if same else ')')); break
+            _GEMBAD.add((gi, W['y'])); brief['winner'] = point(cands_, picked, segs, cmp)   # their next best point, if there is one
+        else: brief['winner'] = {'skip': "Google's AI heard something else there the second time, so these points aren't safe to use"}
+        if brief['winner'].get('mode') != 'point':
+            for i in {i for i, _ in _GEMBAD if gem_heard(i) and any(v['id'] == i for v in picked)}:   # its times were wrong: not kept, the next press listens again
+                for f in (_cap_file(i), _gem_file(i)):
+                    try: os.remove(f)
+                    except OSError: pass
+        if brief['winner'].get('mode') == 'point': brief['winner']['work'] = clean_work(brief.get('work'))
         cp = brief.get('call_prep') or {}
         for w in (cp.get('watch_first') or []) if isinstance(cp, dict) else []:
             if isinstance(w, dict):
@@ -590,17 +961,6 @@ def _tie(brief, picked):
     brief['spots'] = sp
 
 # ---------- 4. the locked cold email ("winner"): one strength their hits share, measured against the newest ----------
-def _int(x):
-    try:
-        x = float(str(x).strip().rstrip('s'))
-        return int(round(x)) if 0 <= x < 7200 else None
-    except Exception: return None
-def clean_strength(st):
-    """the email adds "within the first X seconds" itself: drop Claude's own time words ("show the result in the first seconds")"""
-    # "say what the video is about [in the first seconds]" is the measured hook; without its time words it says nothing ("Your haul video says what the video is about", read in a real email)
-    if re.match(r"(?i)\s*(says?|tells?|states?)\s+(us |you |viewers |people |them )?(what (the|your|this) (video|topic|episode) is( about)?|the topic)\b\W*(?=$|in |within |right |by |from |at |immediately|straight)", str(st or '')): return 'get straight to the point'
-    st = re.sub(r"(?i)\s+(at|in|to|around|for)\s+(about\s+|around\s+|roughly\s+)?\d+\s*(to|-|\u2013)\s*\d+\s+minutes?\b", '', str(st or ''))
-    return re.sub(r"(?i)[\s,]+(?:(?:in|within|during|over)\s+the\s+(?:very\s+)?(?:first|opening)\s+(?:few\s+)?(?:\d+\s+)?(?:seconds?|secs?|moments?|minutes?|lines?)|right away|immediately|straight away|early on|early|up ?front|from the (?:very )?(?:start|first second|beginning)|at the (?:very )?(?:start|beginning))\s*$", '', str(st or '')).strip(' ,')
 def _secs_mmss(t):
     try:
         p = [int(x) for x in str(t or '').strip().split(':')]
@@ -626,138 +986,100 @@ def find_line(sg, text, near=None):
         if best is None or sc > best[0]: best = (sc, i)
     if not best or best[0] < 0.55: return None
     return line_at(sg, sg[best[1]][0])
-def winner(ai, picked, meas, cmp=None, segs=None):
-    """fields for the winning template. Rule (Ritch, 12 Dec): the strength shows in at least 2 of the 3 popular videos and is
-    missing or late in at least 2 of the 3 newest, otherwise the lead is skipped. The measured hook (seconds until they say what
-    the title promised) is checked from the captions; another strength (pacing, personality...) is taken from Claude's reading
-    of the 9 videos. X/Y seconds come from the captions whenever they were measured."""
-    ai = ai if isinstance(ai, dict) else {}
-    G = lambda g: [(v, m or {}) for v, m in zip(picked, meas or [{}] * len(picked)) if v.get('group') == g]
-    SG = {v.get('id'): sg for v, sg in zip(picked, segs)} if segs is not None else None   # None = not checked (old callers/tests)
-    def material(c, lev, R, y):
-        """Ritch 13 Dec: never promise an edit he can't make. The newest video must hold the material for the 20 s trial"""
-        if SG is None: return {}
-        sg = SG.get(R['id']) or []
-        tl = c.get('trial_line') if isinstance(c.get('trial_line'), dict) else {}
-        hit = find_line(sg, tl.get('text'), _secs_mmss(tl.get('time')))
-        if hit: return hit
-        if lev == 'hook' and y is not None: return line_at(sg, y)   # the line where they finally get to it: that moves to the open
-        return None
-    pop, new = G('most popular'), G('newest')
-    usual = (cmp or {}).get('usual_views') or 0
-    vx = lambda v: round(v['views'] / usual, 1) if usual else None
-    def find(t, grp):
-        t = str(t or '').strip().lower()
-        return next(((v, m) for v, m in grp if v['title'].strip().lower() == t), None)
-    ph = [(v, m['topic_at']) for v, m in pop if m.get('topic_at') is not None]
-    nh = [(v, m['topic_at']) for v, m in new if m.get('topic_at') is not None]
-    fast = [(v, t) for v, t in ph if t <= 20]
-    base = sorted(t for _, t in ph)[len(ph) // 2] if ph else None
-    slow = [(v, t) for v, t in nh if base is not None and t >= max(30, base * 2)]
-    hook_ok = len(fast) >= 2 and len(slow) >= 2
-    out = None; ai0 = ai; tried = []
-    ORDER = ['hook', 'pacing', 'personality', 'repetition', 'payoff']
-    alts = [c for c in (ai.get('others') or []) if isinstance(c, dict)]
-    alts.sort(key=lambda c: ORDER.index(str(c.get('leverage') or '').lower()) if str(c.get('leverage') or '').lower() in ORDER else 9)
-    # Ritch 13 Dec: before skipping, try every strength in the formula (Claude's best first, then hook, pacing, personality, repetition, payoff)
-    for c in [ai] + alts:
-        try: hits, miss = int(c.get('popular_hits') or 0), int(c.get('recent_misses') or 0)
-        except Exception: hits = miss = 0
-        st = clean_strength(re.sub(r"^(you|they|he|she)\s+", '', re.sub(r'\s+', ' ', str(c.get('strength') or '')).strip().rstrip('.'), flags=re.I))
-        lev = str(c.get('leverage') or '').lower() or 'other'
-        if st: tried.append(f'{lev} "{st}": {hits} of 3 popular, missing in {miss} of 3 newest')
-        if not (st and hits >= 2 and miss >= 2 and len(st.split()) <= 16): continue   # was 10 words: an 11-word strength skipped good leads
-        P = find(c.get('popular_title'), pop) or (pop[0] if pop else None); R = new[0] if new else None
-        # the email says "your newest one": it has to be true for their very newest video, not the 2nd or 3rd newest (a real email had that wrong)
-        named = find(c.get('recent_title'), new); moved = bool(named and R and named[0] is not R[0])
-        if moved and miss < min(3, len(new)): tried[-1] += " (but not in their very newest video)"; continue
-        if not (P and R): continue
-        if SG is not None and not SG.get(P[0]['id']): tried[-1] += " (but that hit's captions couldn't be read, so it isn't claimed)"; continue
-        x, y = _int(c.get('x_seconds')), _int(c.get('y_seconds'))
-        if lev == 'hook' and P[1].get('topic_at') is not None and R[1].get('topic_at') is not None:
-            x, y = P[1]['topic_at'], R[1]['topic_at']   # measured beats guessed
-            if y < x + 8: tried[-1] += ' (but the captions show the newest gets there just as fast)'; continue
-        if moved and lev != 'hook' or x is None or y is None or y <= x or x > 90: x = y = None
-        tlx = material(c, lev, R[0], y if lev == 'hook' else None)
-        if tlx is None and moved: tlx = line_at((SG or {}).get(R[0]['id']), 0)
-        if tlx is None: tried[-1] += " (but the newest video has nothing to edit for it, so it isn't promised)"; continue
-        out = {'strength': st, 'leverage': lev, 'popular': P[0], 'recent': R[0], 'x': x, 'y': y, 'from': 'ai', 'trial_line': tlx or None,
-               'why': f'Strength used: {lev}' + (' (Claude\'s first pick)' if c is ai else ' (Claude\'s first pick did not hold)') + f'. {hits} of 3 popular show it, {miss} of 3 newest lack it (Claude, from the captions)' + ('. Before: ' + '; '.join(tried[:-1])[:240] if c is not ai and len(tried) > 1 else '')}
-        ai = dict(c, recent_topic='', recent_change='', paragraph='') if moved else c; break
-    if out is None and hook_ok and any(z[0] is new[0][0] for z in slow):
-        P = min(fast, key=lambda z: z[1]); R = next(z for z in slow if z[0] is new[0][0])
-        out = {'strength': 'get into it', 'leverage': 'hook', 'popular': P[0], 'recent': R[0], 'x': P[1], 'y': R[1], 'from': 'measured', 'trial_line': line_at((SG or {}).get(R[0]['id']), R[1]),
-               'why': f'Strength used: hook (measured). {len(fast)} of 3 popular get to the point within 20 s, {len(slow)} of 3 newest take {max(30, (base or 0) * 2)} s or more (measured from captions)'}
-    if out is None:
-        why = []
-        if ph or nh: why.append(f'measured hook: {len(fast)} of {len(ph)} popular get to the point fast, {len(slow)} of {len(nh)} newest are slow')
-        why += tried
-        # last chance: no comparison holds, but their newest video has one clear, fixable thing -> a single-video email (no "vs your hits")
-        sg = ai0.get('single') if isinstance(ai0.get('single'), dict) else {}
-        R1 = new[0] if new else None
-        iss = re.sub(r'\s+', ' ', str(sg.get('issue') or '')).strip().rstrip('.')
-        if iss and (len(iss.split()) > 14 or re.search(r'["\u201c\u201d]|\b\d{1,2}:\d{2}\b|https?://|\u2014', iss)): iss = ''
-        Rs = find(sg.get('recent_title'), new) or R1
-        if Rs and R1 and Rs[0] is not R1[0]: Rs, iss, sg = R1, '', {}   # that fix is in an older video, not in "your newest one"
-        y1 = R1[1].get('topic_at') if R1 else None
-        stl = None
-        if iss and Rs: stl = material(sg, 'single', Rs[0], None)
-        if iss and stl is None and SG is not None: why.append("Claude's single fix: the newest video has nothing to edit for it"); iss = ''
-        if Rs and (iss or (y1 is not None and y1 >= 30)):
-            if not iss: Rs = R1; iss = f'takes about {y1} seconds to get to what the title promises'; stl = line_at((SG or {}).get(R1[0]['id']), y1)
-            tpc = re.sub(r'\s+', ' ', str(sg.get('recent_topic') or '')).strip().rstrip('.').lower()
-            return {'mode': 'single', 'from': 'ai' if sg.get('issue') else 'measured', 'leverage': 'single video', 'strength': '', 'x': None, 'y': None,
-                    'recent_title': Rs[0]['title'], 'recent_id': Rs[0]['id'], 'recent_topic': tpc if tpc and len(tpc.split()) <= 5 and '"' not in tpc else '',
-                    'recent_change': iss, 'popular_title': '', 'popular_id': '', 'popular_views_x': None, 'evidence': '; '.join(why)[:400], 'trial_line': stl or None,
-                    'why': 'Strength used: none held in 2 of 3 hits and 2 of 3 newest, so this is a single-video email about their newest (' + '; '.join(why)[:300] + ')',
-                    'paragraph': '', 'trial_fix': 'open on the payoff, then tighten what comes after it'}
-        # Ritch 13 Dec: never skip for lack of a weakness. Praise the strength their hit really has and offer a tighter first 20 seconds of the latest
-        best = None
-        for c in [ai0] + alts:
-            try: h, m = int(c.get('popular_hits') or 0), int(c.get('recent_misses') or 0)
-            except Exception: h = m = 0
-            stc = clean_strength(re.sub(r"^(you|they|he|she)\s+", '', re.sub(r'\s+', ' ', str(c.get('strength') or '')).strip().rstrip('.'), flags=re.I))
-            Pc = find(c.get('popular_title'), pop) or (pop[0] if pop else None)
-            if SG is not None and not (Pc and SG.get(Pc[0]['id'])): continue   # only praise what was really read, never a guess from the title
-            if stc and h >= 1 and len(stc.split()) <= 16 and (best is None or h > best[1]): best = (c, h, m, stc)
-        R1 = new[0] if new else None
-        if R1 and (best or fast):
-            if best:
-                c, h, m, stc = best; Pp = find(c.get('popular_title'), pop) or (pop[0] if pop else None); same = m <= 1 and (SG is None or bool(SG.get(R1[0]['id'])))
-                tpc = re.sub(r'\s+', ' ', str(c.get('popular_topic') or '')).strip().rstrip('.')
-            else:
-                Pp = min(fast, key=lambda z: z[1]); stc = 'get to the point fast'; tpc = ''
-                same = R1[1].get('topic_at') is not None and R1[1]['topic_at'] <= 20
-            if Pp:
-                return {'mode': 'strength', 'from': 'ai' if best else 'measured', 'leverage': 'strength', 'strength': stc, 'x': None, 'y': None, 'same': bool(same),
-                        'popular_title': Pp[0]['title'], 'popular_id': Pp[0]['id'], 'popular_topic': tpc if tpc and len(tpc.split()) <= 5 and '"' not in tpc else '',
-                        'recent_title': R1[0]['title'], 'recent_id': R1[0]['id'], 'popular_views_x': vx(Pp[0]), 'evidence': '; '.join(why)[:400], 'trial_line': line_at((SG or {}).get(R1[0]['id']), 0),
-                        'why': 'Strength version: no clear gap between their hits and newest videos, so the email praises what their hit does and offers a tighter first 20 seconds of the latest one',
-                        'paragraph': '', 'trial_fix': 'tighten the first 20 seconds: tighter cuts, zooms and captions'}
-        if not (ph or nh or tried) or (SG is not None and not any(SG.values())): return {'skip': "couldn't read their captions or find a clear strength, so there's nothing true to point at"}
-        return {'skip': "none of the strengths (hook, pacing, personality, repetition, payoff) holds in 2 of 3 hits and 2 of 3 newest, and their newest has no clear fix to point at" + (' (' + '; '.join(why) + ')' if why else '')}
-    P, R = out.pop('popular'), out.pop('recent')
-    tp = lambda k, n: (lambda v: v if v and len(v.split()) <= n and not re.search(r'["\u201c\u201d]|\b\d{1,2}:\d{2}\b|https?://|\u2014', v) else '')(re.sub(r'\s+', ' ', str(ai.get(k) or '')).strip().rstrip('.'))
-    if out['from'] == 'ai': out.update(popular_topic=tp('popular_topic', 5), recent_topic=tp('recent_topic', 5), recent_change=tp('recent_change', 12))
-    out.update(popular_title=P['title'], popular_id=P['id'], recent_title=R['title'], recent_id=R['id'], popular_views_x=vx(P),
-               evidence=str(ai0.get('evidence') or '')[:400])
-    q = lambda t: '"' + t + '"'
-    para = re.sub(r'\s+', ' ', str(ai.get('paragraph') or '')).strip() if out['from'] == 'ai' else ''
-    if para and not (q(P['title']) in para and q(R['title']) in para and len(para.split()) <= 70 and not re.search(r'https?://|\b\d{1,2}:\d{2}\b|\u2014', para)): para = ''
-    if not para:
-        why = f"why it got {out['popular_views_x']:g}x your usual views" if (out.get('popular_views_x') or 0) >= 2 else "a big part of why it took off"
-        if out['x'] is not None: para = f"In {q(P['title'])} you {out['strength']} within the first {out['x']} seconds, and I think that's {why}. In {q(R['title'])} it takes about {out['y']}."
-        else: para = f"In {q(P['title'])} you {out['strength']} right away, and I think that's {why}. In {q(R['title'])} that comes much later."
-    out['paragraph'] = para
-    fx = re.sub(r'\s+', ' ', str(ai.get('trial_fix') or '')).strip().rstrip('.')
-    out['trial_fix'] = fx if fx and len(fx.split()) <= 18 else {'hook': 'open on the result, then tighten what comes after it', 'pacing': 'tighten it so it moves like the hit',
-        'personality': 'open on their funniest moment', 'repetition': 'cut the repeated point down to one take', 'payoff': 'tease the payoff in the first seconds'}.get(out['leverage'], 'bring that strength into the first 20 seconds')
-    return out
+def said_name(videos, ai='', about=''):
+    """their first name as they say it at the start of their own videos ("This is Rashid", "I'm Eric"). Captions mishear names, so it has to be the same in two videos"""
+    n = {}
+    for v in videos or []:
+        got = set()
+        for m in re.finditer(r"(?i:\b(?:i'?m|i am|my name is|this is|it'?s)) ([A-Z][a-z]{2,11})\b", str(v.get('excerpt') or '')[:1600]):
+            w = m.group(1)
+            if C.real_name(w): got.add(w)
+        for w in got: n[w] = n.get(w, 0) + 1
+    b = sorted(n.items(), key=lambda x: -x[1])   # else the name Claude found, when it is really there
+    if not (b and b[0][1] >= 2):
+        w = re.sub(r"[^\w'-]", '', str(ai or '').split()[0]) if str(ai or '').strip() else ''
+        if 2 < len(w) < 15 and w[0].isupper() and w.lower() not in C.NOT_NAMES and re.search(r"(?i:\b(?:i'?m|i am|my name is|this is|it'?s|by|with|hi|hey)) " + re.escape(w) + r"\b", ' '.join([str(v.get('transcript') or v.get('excerpt') or '') + ' ' + str(v.get('desc') or '') for v in videos or []] + [about or ''])): return w
+    return b[0][0] if b and b[0][1] >= 2 and (len(b) == 1 or b[1][1] < b[0][1]) else ''
+
+# ---------- 5. the main email (Ritch picked it 26 Dec): one real point they make, and how late it comes ----------
+EARLIEST, LATEST = 45, 300   # a point in the first 45 seconds is not late; after 5 minutes it is just the middle of the video
+def when_words(sec):
+    """seconds -> how a person says it: 90 'about a minute and a half', 144 'almost two and a half minutes'"""
+    h = max(1, int(sec / 30 + 0.5)); d = sec - h * 30
+    if h == 1: h, d = 2, sec - 60   # "almost a minute"
+    N = ['', 'a', 'two', 'three', 'four', 'five', 'six']; m = h // 2
+    w = (f'{N[m]} minute' + ('s' if m > 1 else '')) if h % 2 == 0 else 'a minute and a half' if m == 1 else f'{N[m]} and a half minutes'
+    return ('almost ' if d < -5 else 'a little over ' if d > 7 else 'about ') + w
+_LITTLE = set("""about after again all also and any are because been before being but can could did does doing dont don't even every few for from get gets getting give goes going gonna got had has have having her here him his how idea into it's its just kind know
+like lot make makes making many may more most much need needs not now off one only other our out over own people point really right said same say says see she should some something than that that's the their them then there these they they're thing things think this those
+through too use using very want way we're well were what what's when where which who why will with work would you you're your yours""".split())
+def _content(t):
+    """the words that carry the meaning, cut to a stem: 'skills' = 'skill', 'promoted' = 'promotion'"""
+    return {re.sub(r'(?:ing|ed|es|s|ion|ly|er)$', '', w)[:6] for w in re.findall(r"[a-z0-9']+", str(t or '').lower().replace('\u2019', "'")) if len(w) >= 3 and w not in _LITTLE}
+def said_earlier(sg, sec, like, quote):
+    """the first time the same point is already made before `sec` (most of its words within half a minute), or None"""
+    for want in (_content(like), _content(quote)):
+        if len(want) < 3: continue
+        for i in range(len(sg)):
+            if sg[i][0] >= sec - 12: break
+            got = _content(' '.join(str(z[1]) for z in sg[i:] if z[0] < min(sg[i][0] + 25, sec - 4)))
+            if len(want & got) >= max(3, len(want) * 0.7): return int(sg[i][0])
+    return None
+def _one(t): return re.sub(r'\s+', ' ', str(t or '').replace('\u2019', "'")).strip().rstrip('.,!')
+def clean_like(t):
+    """the words after "I really like", or '' when they don't fit there"""
+    t = re.sub(r'(?i)^(i (really )?(like|love) )', '', X.fix(_one(t))); t = t[:1].lower() + t[1:]
+    ok = re.match(r"(your (point|idea|advice|tip|story|line|example|explanation|comparison|take|rule|way|reminder|trick)\b|how you |the way you |the idea |that you )", t)
+    return t if ok and 5 <= len(t.split()) <= 24 and not re.search(r'https?://|\b\d{1,2}:\d{2}\b|["\u201c\u201d?!\n]', t) else ''
+def clean_topic(t):
+    t = _one(t)
+    return '' if not t or len(t.split()) > 4 or len(t) > 24 or re.search(r'["\u201c\u201d?!]|\bvideos?\b|\b(my|your|our)\b', t, re.I) else t
+def clean_short(t):
+    t = re.sub(r'(?i)^(that |the |your )?(point|idea) (about|that|of) ', '', _one(t))
+    return '' if not 1 <= len(t.split()) <= 7 or re.search(r'["\u201c\u201d?!.]', t) else t
+def clean_work(t):
+    """reads after "is a lot on top of", or '' """
+    t = _one(t); t = t if re.match(r'[A-Z]{2}', t) else t[:1].lower() + t[1:]
+    return '' if not 1 <= len(t.split()) <= 4 or len(t) > 32 or re.search(r"[^\w' &-]|\b(youtube|videos?|channel|content|edit\w*|unknown|none|nothing)\b", t, re.I) else t
+def clean_people(t):
+    t = _one(t)
+    if not re.match(r"(?i)[a-z -]+ who('d| would) [a-z]", t) or len(t.split()) > 8: return "people who'd buy from you"
+    return t if re.match(r'[A-Z]{2}', t) else t[:1].lower() + t[1:]
+def point(cands, picked, segs, cmp=None):
+    """the first of Claude's points that the captions back up: really said there, first said there, late enough, in a video that isn't doing great already.
+    Nothing holds = no email: 'your best part comes late' must be true for the person who checks it"""
+    SG = {v['id']: sg or [] for v, sg in zip(picked, segs)}; new = [v for v in picked if v.get('group') == 'newest']; usual = (cmp or {}).get('usual_views') or 0; why = []
+    if not any(SG.get(v['id']) for v in new): return {'skip': "couldn't read the captions of their newest videos, so there's nothing true to point at"}
+    def one(k): return re.sub(r'\s+', ' ', str(c.get(k) or '').replace('\u2019', "'")).strip().rstrip('.,!')
+    for c in [c for c in (cands or []) if isinstance(c, dict)][:4]:
+        like = clean_like(c.get('like')); bad = lambda m: why.append(f'"{(like or one("like"))[:60]}": {m}')
+        v = next((v for v in new if v['title'].strip().lower() == str(c.get('video') or '').strip().lower()), None)
+        if not v or not SG.get(v['id']): bad('not in a video that was read'); continue
+        sg = SG[v['id']]
+        if not like: bad("doesn't read after \"I really like\""); continue
+        if usual and v['views'] >= usual * 3: bad('that video is already doing far better than usual'); continue
+        if c.get('already_open') in (True, 'true', 'yes'): bad('the opening is just as strong'); continue
+        hit = find_line(sg, c.get('quote'), _secs_mmss(c.get('time')))
+        if not hit: bad("those words aren't in the captions"); continue
+        sec = hit['seconds']; near = _content(' '.join(str(z[1]) for z in sg if sec - 20 <= z[0] <= sec + 60)); want = _content(like)
+        if len(want & near) < max(2, len(want) * 0.35): bad("isn't what they say there"); continue
+        e = said_earlier(sg, sec, like, c.get('quote'))
+        if e is not None: bad(f'already said at {ts(e)}'); continue
+        if sec < EARLIEST: bad(f'comes at {ts(sec)}, early enough'); continue
+        if sec > LATEST or v.get('dur') and sec > v['dur'] * 0.6: bad(f'comes at {ts(sec)}, that is just the middle of the video'); continue
+        if (v['id'], sec) in _GEMBAD: bad('heard differently the second time'); continue
+        line = line_at(sg, sec)
+        return {'mode': 'point', 'from': 'ai', 'leverage': 'late point', 'strength': '', 'like': like, 'topic': clean_topic(c.get('topic')), 'short': clean_short(c.get('short')), 'people': clean_people(c.get('people')), 'when': when_words(sec), 'x': None, 'y': sec,
+                'recent_title': v['title'], 'recent_id': v['id'], 'recent_change': f'their best point ({like}) only comes at {ts(sec)}', 'popular_title': '', 'popular_id': '', 'popular_views_x': None, 'trial_line': line, 'opening': one('opening')[:160],
+                'trial_fix': f'open with the point at {ts(sec)}, then go on as before', 'paragraph': '', 'evidence': one('why')[:200],
+                'why': f'They first say this at {ts(sec)} (checked in the captions).' + (f" The video opens with: {one('opening')[:140]}." if one('opening') else '') + (' Not used: ' + '; '.join(why)[:300] if why else '')}
+    return {'skip': 'none of their 3 newest videos has a strong point that comes late' + (' (' + '; '.join(why)[:400] + ')' if why else '')}
 
 def _caption_note(why, got, total):
     """one plain sentence on why some videos had no captions"""
     c = {k: why.count(k) for k in set(why)}
-    if c.get('blocked'): return f'YouTube is limiting caption reads right now, so {got} of {total} videos were read (the rest go by title). Try Redo in about 10 minutes.'
+    if c.get('blocked') and not C.yt_auto(): return f'Written from {got} of their {total} newest videos.'
+    if c.get('blocked'): return f'YouTube is limiting caption reads right now, so {got} of {total} videos were read (the rest go by title). SwipeReach waits a few hours before it asks again.'
     if c.get('slow'): return f'{got} of {total} videos read: YouTube was slow, the rest go by title.'
     if got == 0: return 'None of these videos have captions, so the brief is based on titles, descriptions and views.'
     return f'{got} of {total} videos have captions; the rest go by title.'
